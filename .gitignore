@@ -3,5 +3,9 @@ __pycache__/
 *.py[cod]
 *.egg-info/
 
+# Java / Gradle / IDE build outputs
+**/bin/
+**/build/
+
 # Local runtime logs / temp
 *.log

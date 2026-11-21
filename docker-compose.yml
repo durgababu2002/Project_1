@@ -10,6 +10,11 @@ services:
       - "5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U admin -d resilience_db"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
     restart: unless-stopped
 
   redis:
@@ -17,6 +22,11 @@ services:
     container_name: resilience_redis
     ports:
       - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
     restart: unless-stopped
 
   target-api:
@@ -35,11 +45,14 @@ services:
       - LOCUST_HOST=http://load-generator:8089
       - TARGET_API_URL=http://target-api:8081
       - SLA_WEBHOOK_URL=${SLA_WEBHOOK_URL:-}
+      - JWT_SECRET=${JWT_SECRET:-resilience-engine-dev-jwt-secret-key-change-in-prod-2026}
     ports:
       - "8080:8080"
     depends_on:
-      - postgres
-      - redis
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
     restart: unless-stopped
 
   load-generator:
@@ -54,8 +67,10 @@ services:
       - "8089:8089"
       - "9189:9189"
     depends_on:
-      - redis
-      - target-api
+      redis:
+        condition: service_healthy
+      target-api:
+        condition: service_started
     command: ["locust", "-f", "locustfile.py", "--host=http://target-api:8081"]
     restart: unless-stopped
 

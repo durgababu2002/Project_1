@@ -1,6 +1,6 @@
 package com.example.control_plane;
 
-import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 
 /**
@@ -50,10 +50,32 @@ public final class AggregatedMetrics {
      */
     public static AggregatedMetrics fromSamples(List<Long> latencies, long errorCount,
                                                 long totalRequests, long timestamp) {
-        List<Long> sorted = new ArrayList<>(latencies);
-        sorted.sort(Long::compareTo);
+        if (latencies == null || latencies.isEmpty()) {
+            return fromPrimitiveSamples(new long[0], errorCount, totalRequests, timestamp);
+        }
+        long[] raw = new long[latencies.size()];
+        int idx = 0;
+        for (Long latency : latencies) {
+            if (latency != null) {
+                raw[idx++] = latency;
+            }
+        }
+        long[] trimmed = idx == raw.length ? raw : Arrays.copyOf(raw, idx);
+        return fromPrimitiveSamples(trimmed, errorCount, totalRequests, timestamp);
+    }
 
-        long count = sorted.size();
+    /**
+     * Primitive {@code long[]} overload to avoid boxing/unboxing overhead when
+     * computing percentiles over high-throughput sliding windows.
+     */
+    public static AggregatedMetrics fromPrimitiveSamples(long[] latencies, long errorCount,
+                                                         long totalRequests, long timestamp) {
+        long[] sorted = (latencies == null || latencies.length == 0)
+                ? new long[0]
+                : Arrays.copyOf(latencies, latencies.length);
+        Arrays.sort(sorted);
+
+        long count = sorted.length;
         long errors = Math.max(0, errorCount);
         // Every request in the window is either a sample or an error; prefer the
         // explicit total the load generator publishes when present.
@@ -64,8 +86,8 @@ public final class AggregatedMetrics {
             return new AggregatedMetrics(0, 0, 0, 0, 0, 0, 0, errorRate, total, timestamp);
         }
 
-        double min = sorted.get(0);
-        double max = sorted.get((int) (count - 1));
+        double min = sorted[0];
+        double max = sorted[(int) (count - 1)];
 
         double sum = 0;
         for (long latency : sorted) {
@@ -82,9 +104,9 @@ public final class AggregatedMetrics {
                 total, timestamp);
     }
 
-    private static double nearestRank(List<Long> sorted, int percentile) {
-        double rank = Math.ceil((percentile / 100.0) * sorted.size());
-        return sorted.get((int) Math.max(1, rank) - 1);
+    private static double nearestRank(long[] sorted, int percentile) {
+        double rank = Math.ceil((percentile / 100.0) * sorted.length);
+        return sorted[Math.max(1, (int) rank) - 1];
     }
 
     public long getSampleCount() { return sampleCount; }

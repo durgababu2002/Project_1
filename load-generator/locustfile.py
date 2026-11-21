@@ -8,6 +8,8 @@ from prometheus_client import start_http_server, Counter, Gauge, Histogram
 
 REDIS_HOST = os.getenv("REDIS_HOST", "localhost")
 REDIS_PORT = int(os.getenv("REDIS_PORT", 6379))
+_redis_pool = None
+_redis_pool_lock = threading.Lock()
 redis_client = None
 
 # Prometheus exporter configuration
@@ -41,16 +43,73 @@ _buffer_lock = threading.Lock()
 _total_requests = 0
 _total_errors = 0
 
+# Batched 1-second live telemetry summary (eliminates per-request Redis/WS flood).
+_telemetry_lock = threading.Lock()
+_sec_requests = 0
+_sec_errors = 0
+_sec_latency_sum = 0.0
+_sec_status_codes = {}
+
 AGG_BATCH_SECONDS = float(os.getenv("AGG_BATCH_SECONDS", "2"))
+TELEMETRY_INTERVAL_SECONDS = float(os.getenv("TELEMETRY_INTERVAL_SECONDS", "1"))
 
 
-def _record_sample(response_time_ms, failed):
+def _record_sample(response_time_ms, failed, status_code):
     global _total_requests, _total_errors
+    global _sec_requests, _sec_errors, _sec_latency_sum
     with _buffer_lock:
         _latencies_buffer.append(float(response_time_ms))
         _total_requests += 1
         if failed:
             _total_errors += 1
+
+    code_key = str(status_code)
+    with _telemetry_lock:
+        _sec_requests += 1
+        _sec_latency_sum += float(response_time_ms)
+        if failed:
+            _sec_errors += 1
+        _sec_status_codes[code_key] = _sec_status_codes.get(code_key, 0) + 1
+
+
+def _publish_telemetry_to_redis():
+    """Publish a compact 1-second telemetry summary to locust_metrics."""
+    global _sec_requests, _sec_errors, _sec_latency_sum
+    last_sent_nonzero = False
+    while True:
+        time.sleep(TELEMETRY_INTERVAL_SECONDS)
+        with _telemetry_lock:
+            req_count = _sec_requests
+            err_count = _sec_errors
+            latency_sum = _sec_latency_sum
+            status_codes = dict(_sec_status_codes)
+            _sec_requests = 0
+            _sec_errors = 0
+            _sec_latency_sum = 0.0
+            _sec_status_codes.clear()
+
+        if req_count == 0 and not last_sent_nonzero:
+            continue
+
+        last_sent_nonzero = req_count > 0
+        interval = max(TELEMETRY_INTERVAL_SECONDS, 0.1)
+        payload = {
+            "type": "summary",
+            "timestamp": int(time.time() * 1000),
+            "interval_sec": interval,
+            "rps": round(req_count / interval, 2),
+            "request_count": req_count,
+            "error_count": err_count,
+            "avg_latency_ms": round(latency_sum / req_count, 2) if req_count > 0 else 0.0,
+            "error_rate_percent": round((err_count / req_count) * 100.0, 2) if req_count > 0 else 0.0,
+            "status_codes": status_codes,
+        }
+        try:
+            client = get_redis()
+            if client:
+                client.publish("locust_metrics", json.dumps(payload))
+        except Exception:
+            pass
 
 
 def _publish_aggregates_to_redis():
@@ -115,6 +174,7 @@ def _start_exporter_threads():
             start_http_server(PROM_PORT)
             print(f"Prometheus exporter listening on :{PROM_PORT}/metrics")
             threading.Thread(target=_publish_stats_loop, daemon=True).start()
+            threading.Thread(target=_publish_telemetry_to_redis, daemon=True).start()
             threading.Thread(target=_publish_aggregates_to_redis, daemon=True).start()
             _exporter_started = True
         except Exception as e:
@@ -132,12 +192,21 @@ def on_test_start(environment, **kwargs):
 
 
 def get_redis():
-    global redis_client
+    global _redis_pool, redis_client
     if redis_client is None:
-        try:
-            redis_client = redis.Redis(host=REDIS_HOST, port=REDIS_PORT, db=0, socket_timeout=2.0)
-        except Exception:
-            redis_client = None
+        with _redis_pool_lock:
+            if redis_client is None:
+                try:
+                    _redis_pool = redis.ConnectionPool(
+                        host=REDIS_HOST,
+                        port=REDIS_PORT,
+                        db=0,
+                        socket_timeout=2.0,
+                        max_connections=16,
+                    )
+                    redis_client = redis.Redis(connection_pool=_redis_pool)
+                except Exception:
+                    redis_client = None
     return redis_client
 
 @events.request.add_listener
@@ -154,31 +223,14 @@ def on_request(request_type, name, response_time, response_length, response, con
 
     method = request_type or "unknown"
 
-    # Record the raw latency for the SLA aggregate window.
-    _record_sample(response_time, status == "failure")
+    # Record the raw latency for the SLA aggregate window & 1s telemetry summary.
+    _record_sample(response_time, status == "failure", status_code)
 
     # Always record Prometheus metrics (independent of Redis availability)
     REQUESTS_TOTAL.labels(method=method, status=str(status_code)).inc()
     if status == "failure":
         FAILURES_TOTAL.labels(method=method).inc()
     RESPONSE_TIME.labels(method=method).observe(response_time / 1000.0)
-
-    metric = {
-        "timestamp": time.time(),
-        "request_type": request_type,
-        "name": name,
-        "response_time": response_time,
-        "status_code": status_code,
-        "status": status,
-    }
-
-    # Publish to Redis for the real-time dashboard (best-effort)
-    try:
-        client = get_redis()
-        if client:
-            client.publish("locust_metrics", json.dumps(metric))
-    except Exception:
-        pass
 
 class MockApiUser(HttpUser):
     wait_time = between(1, 2)

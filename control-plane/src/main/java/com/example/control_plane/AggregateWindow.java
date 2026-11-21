@@ -2,18 +2,17 @@ package com.example.control_plane;
 
 import org.springframework.stereotype.Component;
 
-import java.util.ArrayList;
-import java.util.Iterator;
+import java.util.ArrayDeque;
+import java.util.Deque;
 import java.util.List;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 /**
- * In-memory sliding window of raw latency samples as they stream in from Redis
- * aggregates. Samples older than {@code windowMs} are evicted so percentile math
- * always reflects a recent, fixed-duration measurement period.
- *
- * <p>Error counts are tracked <em>per incoming batch</em> and expire together
- * with the samples they belong to, so the error rate stays windowed rather than
- * accumulating over the lifetime of the load test.</p>
+ * Sliding window of raw latency samples as they stream in from Redis aggregates.
+ * Samples older than {@code windowMs} are evicted in O(1) amortized time from
+ * {@link ArrayDeque} heads, and a {@link ReentrantReadWriteLock} allows
+ * primitive {@code long[]} snapshots to be sorted outside the lock without
+ * stalling concurrent ingestion.
  */
 @Component
 public class AggregateWindow {
@@ -29,8 +28,9 @@ public class AggregateWindow {
     private record Batch(long timestamp, long errorCount, long totalRequests) {
     }
 
-    private final List<Sample> samples = new ArrayList<>();
-    private final List<Batch> batches = new ArrayList<>();
+    private final Deque<Sample> samples = new ArrayDeque<>();
+    private final Deque<Batch> batches = new ArrayDeque<>();
+    private final ReentrantReadWriteLock lock = new ReentrantReadWriteLock();
     private final long windowMs;
     private long latestTimestamp = 0;
 
@@ -43,49 +43,61 @@ public class AggregateWindow {
     }
 
     /** Appends one batch of raw latency samples (with their observed error counts). */
-    public synchronized void addBatch(List<Long> latencies, long batchErrorCount,
-                                      long batchTotalRequests, long now) {
+    public void addBatch(List<Long> latencies, long batchErrorCount,
+                         long batchTotalRequests, long now) {
         long current = now > 0 ? now : System.currentTimeMillis();
-        this.latestTimestamp = Math.max(this.latestTimestamp, current);
-        if (batchErrorCount > 0 || batchTotalRequests > 0) {
-            batches.add(new Batch(current, batchErrorCount, batchTotalRequests));
-        }
-        for (Long latency : latencies) {
-            if (latency != null) {
-                samples.add(new Sample(current, latency));
+        lock.writeLock().lock();
+        try {
+            this.latestTimestamp = Math.max(this.latestTimestamp, current);
+            if (batchErrorCount > 0 || batchTotalRequests > 0) {
+                batches.addLast(new Batch(current, batchErrorCount, batchTotalRequests));
             }
+            if (latencies != null) {
+                for (Long latency : latencies) {
+                    if (latency != null) {
+                        samples.addLast(new Sample(current, latency));
+                    }
+                }
+            }
+            evictLocked(current);
+        } finally {
+            lock.writeLock().unlock();
         }
-        evict(current);
     }
 
-    private void evict(long now) {
+    private boolean needsEvictionLocked(long now) {
         long cutoff = now - windowMs;
-        Iterator<Sample> sampleIt = samples.iterator();
-        while (sampleIt.hasNext()) {
-            if (sampleIt.next().timestamp() < cutoff) {
-                sampleIt.remove();
-            } else {
-                break;
-            }
+        Sample firstSample = samples.peekFirst();
+        if (firstSample != null && firstSample.timestamp() < cutoff) {
+            return true;
         }
-        Iterator<Batch> batchIt = batches.iterator();
-        while (batchIt.hasNext()) {
-            if (batchIt.next().timestamp() < cutoff) {
-                batchIt.remove();
-            } else {
-                break;
-            }
+        Batch firstBatch = batches.peekFirst();
+        return firstBatch != null && firstBatch.timestamp() < cutoff;
+    }
+
+    private void evictLocked(long now) {
+        long cutoff = now - windowMs;
+        while (!samples.isEmpty() && samples.peekFirst().timestamp() < cutoff) {
+            samples.pollFirst();
+        }
+        while (!batches.isEmpty() && batches.peekFirst().timestamp() < cutoff) {
+            batches.pollFirst();
         }
     }
 
     /** Clears all samples and batches from the sliding window. */
-    public synchronized void clear() {
-        samples.clear();
-        batches.clear();
-        latestTimestamp = 0;
+    public void clear() {
+        lock.writeLock().lock();
+        try {
+            samples.clear();
+            batches.clear();
+            latestTimestamp = 0;
+        } finally {
+            lock.writeLock().unlock();
+        }
     }
 
-    private long determineNow() {
+    private long determineNowLocked() {
         // If timestamps in window are real epoch milliseconds (year 2000+),
         // evict against current wall-clock time so inactivity decays window.
         // Otherwise use latestTimestamp for synthetic test fixtures.
@@ -96,34 +108,73 @@ public class AggregateWindow {
     }
 
     /** Computes percentile statistics over the current window contents. */
-    public synchronized AggregatedMetrics aggregate() {
-        return aggregate(determineNow());
+    public AggregatedMetrics aggregate() {
+        long now;
+        lock.readLock().lock();
+        try {
+            now = determineNowLocked();
+        } finally {
+            lock.readLock().unlock();
+        }
+        return aggregate(now);
     }
 
     /** Computes percentile statistics over the window contents relative to a specific time. */
-    public synchronized AggregatedMetrics aggregate(long now) {
-        if (now > 0) {
-            evict(now);
-        }
-        List<Long> latencies = new ArrayList<>(samples.size());
-        for (Sample s : samples) {
-            latencies.add(s.latency);
-        }
+    public AggregatedMetrics aggregate(long now) {
+        long[] snapshotLatencies;
         long errorCount = 0;
         long totalRequests = 0;
-        for (Batch b : batches) {
-            errorCount += b.errorCount();
-            totalRequests += b.totalRequests();
+
+        lock.readLock().lock();
+        try {
+            if (now > 0 && needsEvictionLocked(now)) {
+                lock.readLock().unlock();
+                lock.writeLock().lock();
+                try {
+                    evictLocked(now);
+                    lock.readLock().lock();
+                } finally {
+                    lock.writeLock().unlock();
+                }
+            }
+            snapshotLatencies = new long[samples.size()];
+            int i = 0;
+            for (Sample s : samples) {
+                snapshotLatencies[i++] = s.latency();
+            }
+            for (Batch b : batches) {
+                errorCount += b.errorCount();
+                totalRequests += b.totalRequests();
+            }
+        } finally {
+            lock.readLock().unlock();
         }
-        return AggregatedMetrics.fromSamples(latencies, errorCount, totalRequests,
+
+        // Compute dual-pivot sort & nearest-rank percentiles outside the lock.
+        return AggregatedMetrics.fromPrimitiveSamples(
+                snapshotLatencies,
+                errorCount,
+                totalRequests,
                 now > 0 ? now : System.currentTimeMillis());
     }
 
-    public synchronized int currentSampleCount() {
-        long now = determineNow();
-        if (now > 0) {
-            evict(now);
+    public int currentSampleCount() {
+        lock.readLock().lock();
+        try {
+            long now = determineNowLocked();
+            if (now > 0 && needsEvictionLocked(now)) {
+                lock.readLock().unlock();
+                lock.writeLock().lock();
+                try {
+                    evictLocked(now);
+                    lock.readLock().lock();
+                } finally {
+                    lock.writeLock().unlock();
+                }
+            }
+            return samples.size();
+        } finally {
+            lock.readLock().unlock();
         }
-        return samples.size();
     }
 }

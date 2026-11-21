@@ -14,8 +14,10 @@ import java.util.Map;
 import java.util.Random;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Supplier;
 
 /**
  * Week 3 — the "on-demand chaos experiment" fault engine.
@@ -65,7 +67,7 @@ public class ChaosService {
     private final Object memoryLock = new Object();
     private volatile Semaphore dbPool;
 
-    private Random random = new Random();
+    private volatile Supplier<Random> randomSupplier = ThreadLocalRandom::current;
 
     public ChaosService(MeterRegistry meterRegistry) {
         registerGauges(meterRegistry);
@@ -249,17 +251,18 @@ public class ChaosService {
     }
 
     private void maybeThrow(ActiveFault fault, HttpStatus status, int ratePercent) {
-        if (ratePercent >= 100 || random.nextDouble() * 100 < ratePercent) {
+        if (ratePercent >= 100 || randomSupplier.get().nextDouble() * 100 < ratePercent) {
             throw new ResponseStatusException(status, "Chaos Engineering " + fault.type() + " Injection");
         }
     }
 
     private void maybeThrow4xx(ActiveFault fault) {
         int rate = fault.param("ratePercent", 100);
-        if (rate < 100 && random.nextDouble() * 100 >= rate) {
+        Random rng = randomSupplier.get();
+        if (rate < 100 && rng.nextDouble() * 100 >= rate) {
             return;
         }
-        int roll = random.nextInt(3);
+        int roll = rng.nextInt(3);
         HttpStatus status = switch (roll) {
             case 0 -> HttpStatus.BAD_REQUEST;
             case 1 -> HttpStatus.NOT_FOUND;
@@ -356,7 +359,7 @@ public class ChaosService {
 
     /** Test seam: deterministic random for rate-based faults. */
     void setRandomSource(Random source) {
-        this.random = source;
+        this.randomSupplier = () -> source;
     }
 
     // ------------------------------------------------------------------

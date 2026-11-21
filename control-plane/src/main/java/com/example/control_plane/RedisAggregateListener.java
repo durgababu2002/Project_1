@@ -10,6 +10,7 @@ import org.springframework.data.redis.connection.MessageListener;
 import org.springframework.data.redis.connection.RedisConnectionFactory;
 import org.springframework.data.redis.listener.ChannelTopic;
 import org.springframework.data.redis.listener.RedisMessageListenerContainer;
+import org.springframework.messaging.simp.SimpMessagingTemplate;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -28,6 +29,9 @@ public class RedisAggregateListener implements MessageListener {
 
     @Autowired
     private AggregateWindow aggregateWindow;
+
+    @Autowired(required = false)
+    private SimpMessagingTemplate messagingTemplate;
 
     @Bean
     RedisMessageListenerContainer aggregateContainer(RedisConnectionFactory connectionFactory) {
@@ -56,6 +60,11 @@ public class RedisAggregateListener implements MessageListener {
             long timestamp = root.path("timestamp").asLong(System.currentTimeMillis());
 
             aggregateWindow.addBatch(latencies, errorCount, totalRequests, timestamp);
+            if (messagingTemplate != null) {
+                messagingTemplate.convertAndSend(
+                        "/topic/sla",
+                        (Object) SlaStatusController.toPayload(aggregateWindow.aggregate()));
+            }
         } catch (Exception e) {
             e.printStackTrace();
         }

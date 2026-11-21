@@ -1,55 +1,81 @@
 package com.example.target_api;
 
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.server.ResponseStatusException;
 
+import java.util.Deque;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
-import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ConcurrentLinkedDeque;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * Mock target microservice with Week 3 fault-injection capabilities. All chaos
- * state lives in {@link ChaosService} (time-boxed, self-recovering, scoped);
- * this controller only wires HTTP access to it.
+ * Mock target microservice with Week 3 fault-injection capabilities and a
+ * toggleable Resilience4j protection layer.
  */
 @RestController
 @RequestMapping("/api/products")
 @CrossOrigin(origins = "*")
 public class MockController {
 
-    private static final int MAX_PRODUCTS = 100;
-    private final List<Product> products = new CopyOnWriteArrayList<>();
+    static final int MAX_PRODUCTS = 100;
+    private final Deque<Product> products = new ConcurrentLinkedDeque<>();
+    private final AtomicInteger productCount = new AtomicInteger(0);
     private final ChaosService chaosService;
+    private final ProductResilienceService resilienceService;
 
     public MockController(ChaosService chaosService) {
+        this(chaosService, new ProductResilienceService(new SimpleMeterRegistry()));
+    }
+
+    @Autowired
+    public MockController(ChaosService chaosService, ProductResilienceService resilienceService) {
         this.chaosService = chaosService;
+        this.resilienceService = resilienceService;
         // Initialize with some dummy data
         for (int i = 0; i < 5; i++) {
             Product p = new Product();
             p.setId(UUID.randomUUID().toString());
             p.setName("Product " + i);
             p.setPrice(10.0 + i);
-            products.add(p);
+            products.addLast(p);
+            productCount.incrementAndGet();
         }
+        this.resilienceService.updateCache(List.copyOf(products));
     }
 
     @GetMapping
-    public ResponseEntity<List<Product>> getProducts() throws InterruptedException {
-        chaosService.applyChaos("GET");
-        return ResponseEntity.ok(products);
+    public ResponseEntity<List<Product>> getProducts() throws Exception {
+        ProductResilienceService.CatalogOutcome outcome = resilienceService.executeGet(() -> {
+            chaosService.applyChaos("GET");
+            return List.copyOf(products);
+        });
+        return ResponseEntity.ok()
+                .header("X-Resilience-Mode", outcome.resilienceEnabled() ? "ON" : "OFF")
+                .header("X-Resilience-Fallback", String.valueOf(outcome.fallback()))
+                .header("X-Circuit-Breaker-State", outcome.circuitBreakerState())
+                .body(outcome.products());
     }
 
     @PostMapping
     public ResponseEntity<Product> createProduct(@RequestBody Product product) throws InterruptedException {
         chaosService.applyChaos("POST");
         product.setId(UUID.randomUUID().toString());
-        while (products.size() >= MAX_PRODUCTS) {
-            products.remove(0);
+        products.addLast(product);
+        if (productCount.incrementAndGet() > MAX_PRODUCTS) {
+            while (productCount.get() > MAX_PRODUCTS) {
+                if (products.pollFirst() != null) {
+                    productCount.decrementAndGet();
+                } else {
+                    break;
+                }
+            }
         }
-        products.add(product);
         return ResponseEntity.status(HttpStatus.CREATED).body(product);
     }
 
@@ -121,6 +147,27 @@ public class MockController {
     public ResponseEntity<String> resetChaos() {
         chaosService.reset();
         return ResponseEntity.ok("Chaos injection reset");
+    }
+
+    // ------------------------------------------------------------------
+    // Resilience4j protection controls
+    // ------------------------------------------------------------------
+
+    @GetMapping("/resilience/status")
+    public ResponseEntity<Map<String, Object>> resilienceStatus() {
+        return ResponseEntity.ok(resilienceService.status());
+    }
+
+    @PostMapping("/resilience/toggle")
+    public ResponseEntity<Map<String, Object>> toggleResilience(@RequestParam boolean enabled) {
+        resilienceService.setEnabled(enabled);
+        return ResponseEntity.ok(resilienceService.status());
+    }
+
+    @PostMapping("/resilience/reset")
+    public ResponseEntity<Map<String, Object>> resetResilience() {
+        resilienceService.reset();
+        return ResponseEntity.ok(resilienceService.status());
     }
 
     public static class Product {

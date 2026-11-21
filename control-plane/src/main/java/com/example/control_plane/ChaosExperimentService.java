@@ -3,10 +3,14 @@ package com.example.control_plane;
 import tools.jackson.core.JacksonException;
 import tools.jackson.core.type.TypeReference;
 import tools.jackson.databind.ObjectMapper;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.PageRequest;
+import org.springframework.http.MediaType;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
-import org.springframework.web.client.RestTemplate;
+import org.springframework.web.client.RestClient;
 
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -69,9 +73,10 @@ public class ChaosExperimentService {
     private final AggregateWindow aggregateWindow;
     private final String targetApiUrl;
 
-    private final RestTemplate restTemplate = new RestTemplate();
+    private RestClient restClient = ControlPlaneConfig.defaultRestClient();
     private final ObjectMapper objectMapper = new ObjectMapper();
 
+    @Autowired
     public ChaosExperimentService(
             ChaosExperimentRepository repository,
             AggregateWindow aggregateWindow,
@@ -81,6 +86,13 @@ public class ChaosExperimentService {
         this.targetApiUrl = targetApiUrl;
     }
 
+    @Autowired(required = false)
+    void setRestClient(RestClient restClient) {
+        if (restClient != null) {
+            this.restClient = restClient;
+        }
+    }
+
     /** Game-day library: which experiments the dashboard may launch. */
     public Map<String, Map<String, Object>> library() {
         return LIBRARY;
@@ -88,6 +100,12 @@ public class ChaosExperimentService {
 
     public List<ChaosExperiment> listAll() {
         return repository.findAllByOrderByStartedAtDesc();
+    }
+
+    public Page<ChaosExperiment> listPaged(int page, int size) {
+        int safeSize = Math.max(1, Math.min(size, 100));
+        return repository.findAllByOrderByStartedAtDesc(
+                PageRequest.of(Math.max(0, page), safeSize));
     }
 
     public Optional<ChaosExperiment> find(Long id) {
@@ -168,6 +186,23 @@ public class ChaosExperimentService {
         });
     }
 
+    /**
+     * Resets all faults directly on the Target API (used by dashboard panic
+     * rollback so legacy slider faults are also cleared even when no tracked
+     * experiment row is RUNNING).
+     */
+    public void resetTargetFaults() {
+        try {
+            restClient.post()
+                    .uri(targetApiUrl + "/api/products/chaos/reset")
+                    .retrieve()
+                    .toBodilessEntity();
+            System.out.println("[CHAOS] Reset all Target API faults");
+        } catch (Exception e) {
+            System.err.println("[CHAOS] Target reset failed: " + e.getMessage());
+        }
+    }
+
     private void rollback(ChaosExperiment exp, String note) {
         long now = System.currentTimeMillis();
         exp.setStatus("ROLLED_BACK");
@@ -176,7 +211,10 @@ public class ChaosExperimentService {
         exp.setNote(note);
         repository.save(exp);
         try {
-            restTemplate.postForEntity(targetApiUrl + "/api/products/chaos/reset", null, String.class);
+            restClient.post()
+                    .uri(targetApiUrl + "/api/products/chaos/reset")
+                    .retrieve()
+                    .toBodilessEntity();
             System.out.println("[CHAOS] Reset Target API faults for experiment " + exp.getId());
         } catch (Exception e) {
             System.err.println("[CHAOS] Target reset failed for experiment " + exp.getId() + ": " + e.getMessage());
@@ -197,7 +235,12 @@ public class ChaosExperimentService {
             } catch (JacksonException ignored) {
                 // configJson was written by us; treat parse failure as empty intensity
             }
-            restTemplate.postForEntity(targetApiUrl + "/api/products/chaos/experiment", body, String.class);
+            restClient.post()
+                    .uri(targetApiUrl + "/api/products/chaos/experiment")
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .body(body)
+                    .retrieve()
+                    .toBodilessEntity();
             return true;
         } catch (Exception e) {
             System.err.println("[CHAOS] Target API injection failed: " + e.getMessage());

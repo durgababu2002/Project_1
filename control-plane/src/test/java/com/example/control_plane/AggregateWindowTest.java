@@ -4,6 +4,10 @@ import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -88,6 +92,47 @@ class AggregateWindowTest {
         AggregatedMetrics m = window.aggregate();
         assertThat(m.getSampleCount()).isZero();
         assertThat(window.currentSampleCount()).isZero();
+    }
+
+    @Test
+    void concurrentIngestionAndAggregationIsThreadSafe() throws Exception {
+        AggregateWindow window = new AggregateWindow(60_000L);
+        int writers = 4;
+        int batchesPerWriter = 25;
+        ExecutorService pool = Executors.newFixedThreadPool(6);
+        CountDownLatch start = new CountDownLatch(1);
+        List<Future<?>> futures = new ArrayList<>();
+
+        for (int w = 0; w < writers; w++) {
+            futures.add(pool.submit(() -> {
+                start.await();
+                long now = System.currentTimeMillis();
+                for (int b = 0; b < batchesPerWriter; b++) {
+                    window.addBatch(List.of(10L, 20L, 30L, 40L), 1, 4, now + b);
+                }
+                return null;
+            }));
+        }
+        for (int r = 0; r < 2; r++) {
+            futures.add(pool.submit(() -> {
+                start.await();
+                for (int i = 0; i < 50; i++) {
+                    AggregatedMetrics m = window.aggregate();
+                    assertThat(m.getP99()).isGreaterThanOrEqualTo(0.0);
+                }
+                return null;
+            }));
+        }
+
+        start.countDown();
+        for (Future<?> f : futures) {
+            f.get();
+        }
+        pool.shutdownNow();
+
+        AggregatedMetrics finalMetrics = window.aggregate();
+        assertThat(finalMetrics.getSampleCount()).isEqualTo(writers * batchesPerWriter * 4L);
+        assertThat(finalMetrics.getErrorRate()).isEqualTo(0.25);
     }
 
     private List<Long> range(int from, int to) {

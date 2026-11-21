@@ -15,10 +15,30 @@
 <body>
     <div class="app-container">
         <header class="glass-panel">
-            <h1>API Resilience Engine</h1>
-            <div class="status-indicator">
-                <span class="dot disconnected" id="connectionDot"></span>
-                <span id="connectionText">Disconnected</span>
+            <div>
+                <h1>API Resilience Engine</h1>
+                <p class="header-subtitle">
+                    Spring Boot Control Plane · Real-Time SLA Engine · Chaos Game-Day Lab ·
+                    <a href="/swagger-ui.html" target="_blank" rel="noopener" class="doc-link">Swagger API Docs ↗</a>
+                </p>
+            </div>
+            <div class="header-right">
+                <div class="auth-bar" id="authBar">
+                    <div id="authLoggedOut" class="auth-form">
+                        <input type="text" id="authUsername" value="engineer" placeholder="Username" aria-label="Username">
+                        <input type="password" id="authPassword" value="engineer123" placeholder="Password" aria-label="Password">
+                        <button id="btnLogin" class="btn primary compact">Sign In</button>
+                    </div>
+                    <div id="authLoggedIn" class="auth-user hidden">
+                        <span class="badge running" id="authRoleBadge">ENGINEER</span>
+                        <span id="authUserLabel" class="auth-name"></span>
+                        <button id="btnLogout" class="btn secondary compact">Sign Out</button>
+                    </div>
+                </div>
+                <div class="status-indicator">
+                    <span class="dot disconnected" id="connectionDot"></span>
+                    <span id="connectionText">Disconnected</span>
+                </div>
             </div>
         </header>
 
@@ -37,9 +57,25 @@
             <!-- Controls Panel -->
             <section class="panel glass-panel controls">
                 <h2>Control Plane</h2>
-                
+
                 <div class="control-group">
                     <h3>Load Generator</h3>
+                    <div class="form-stack">
+                        <label class="field-row">
+                            <span>Test Name</span>
+                            <input type="text" id="testNameInput" value="UI Triggered Test" maxlength="80">
+                        </label>
+                        <div class="field-pair">
+                            <label class="field-col">
+                                <span>Virtual Users</span>
+                                <input type="number" id="targetUsersInput" value="50" min="1" max="1000">
+                            </label>
+                            <label class="field-col">
+                                <span>Spawn Rate (/s)</span>
+                                <input type="number" id="spawnRateInput" value="10" min="1" max="200">
+                            </label>
+                        </div>
+                    </div>
                     <div class="btn-group">
                         <button id="btnStart" class="btn primary">Start Load Test</button>
                         <button id="btnStop" class="btn danger" disabled>Stop Test</button>
@@ -58,11 +94,69 @@
                             <input type="number" id="slaLimitErrInput" value="1" min="0" step="0.5">
                         </label>
                     </div>
-                    <p class="hint">On breach: auto-stop load · rollback chaos · webhook alert</p>
+                    <p class="hint">On breach: auto-stop load · rollback chaos · async webhook alert</p>
                 </div>
 
+                <!-- Phase 2: Resilience4j Shield -->
+                <div class="control-group resilience-group">
+                    <div class="section-head">
+                        <h3>Resilience4j Shield</h3>
+                        <span id="resilienceModeBadge" class="badge failed">DISABLED</span>
+                    </div>
+                    <div class="resilience-stats">
+                        <div><span>Circuit Breaker</span><strong id="cbStateValue">CLOSED</strong></div>
+                        <div><span>Failure Rate</span><strong id="cbFailureRate">0.0%</strong></div>
+                        <div><span>Bulkhead Free</span><strong id="bhAvailable">25</strong></div>
+                        <div><span>Fallbacks</span><strong id="fallbackCountValue">0</strong></div>
+                    </div>
+                    <div class="btn-group">
+                        <button id="btnToggleResilience" class="btn primary compact">Enable Shield</button>
+                        <button id="btnResetResilience" class="btn secondary compact">Reset CB</button>
+                    </div>
+                    <p class="hint">Circuit Breaker + Bulkhead + Retry + cached catalog fallback on target-api</p>
+                </div>
+
+                <!-- Week 3 Chaos Game-Day Launcher -->
+                <div class="control-group chaos-gameday">
+                    <div class="section-head">
+                        <h3>Chaos Game-Day</h3>
+                        <button id="btnPanicRollback" class="btn danger compact" title="Stop all running experiments and reset Target API faults">Panic Rollback</button>
+                    </div>
+                    <div class="form-stack">
+                        <label class="field-col">
+                            <span>Experiment Type</span>
+                            <select id="chaosTypeSelect">
+                                <option value="NETWORK_LATENCY">Network Latency</option>
+                            </select>
+                        </label>
+                        <p id="chaosTypeDesc" class="hint"></p>
+                        <div class="field-pair">
+                            <label class="field-col">
+                                <span>Scope</span>
+                                <select id="chaosScopeSelect">
+                                    <option value="ALL">ALL</option>
+                                    <option value="GET">GET</option>
+                                    <option value="POST">POST</option>
+                                </select>
+                            </label>
+                            <label class="field-col">
+                                <span>Duration (s)</span>
+                                <input type="number" id="chaosDurationInput" value="30" min="1" max="3600">
+                            </label>
+                        </div>
+                        <div id="chaosIntensityInputs" class="intensity-grid"></div>
+                        <button id="btnLaunchChaos" class="btn warning">Launch Chaos Experiment</button>
+                    </div>
+
+                    <div id="activeChaosSection" class="active-chaos hidden">
+                        <h4>Active Experiments</h4>
+                        <div id="activeChaosList" class="active-chaos-list"></div>
+                    </div>
+                </div>
+
+                <!-- Quick Legacy Sliders -->
                 <div class="control-group chaos-group">
-                    <h3>Chaos Engineering</h3>
+                    <h3>Quick Sliders (Target API Direct)</h3>
                     <div class="chaos-controls">
                         <div class="chaos-item">
                             <label>Inject DB Latency (ms)</label>
@@ -97,10 +191,10 @@
                 </div>
             </section>
 
-            <!-- SLA Engine Panel (percentiles from real Redis aggregates) -->
+            <!-- SLA Engine Panel (percentiles pushed via /topic/sla) -->
             <section class="panel glass-panel sla">
                 <h2>Real-Time SLA Engine</h2>
-                <p class="panel-subtitle">p50 / p95 / p99 / min / max from Redis aggregates (nearest-rank)</p>
+                <p class="panel-subtitle">p50 / p95 / p99 / min / max streamed via WebSocket from Redis sliding window</p>
                 <div class="sla-grid">
                     <div class="sla-card">
                         <h4>p50</h4>
@@ -134,9 +228,72 @@
 
             <!-- Charts Panel -->
             <section class="panel glass-panel charts">
-                <h2>Latency Distribution</h2>
+                <h2>Latency Distribution (Avg vs p99)</h2>
                 <div class="chart-container">
                     <canvas id="metricsChart"></canvas>
+                </div>
+            </section>
+
+            <!-- Run History Panel -->
+            <section class="panel glass-panel history">
+                <div class="history-header">
+                    <div class="history-tabs">
+                        <button id="tabLoadTests" class="tab-btn active">Load Test History</button>
+                        <button id="tabChaosHistory" class="tab-btn">Chaos Game-Day History</button>
+                    </div>
+                    <div class="history-actions">
+                        <button id="btnRefreshHistory" class="btn secondary compact">Refresh</button>
+                        <button id="btnExportReport" class="btn primary compact">Export Report (JSON)</button>
+                    </div>
+                </div>
+
+                <div id="loadTestsView" class="table-wrap">
+                    <table class="history-table">
+                        <thead>
+                            <tr>
+                                <th>ID</th>
+                                <th>Name</th>
+                                <th>Users / Spawn</th>
+                                <th>SLA Limits</th>
+                                <th>Status</th>
+                                <th>Duration</th>
+                                <th>Breach Reason</th>
+                            </tr>
+                        </thead>
+                        <tbody id="loadTestsBody">
+                            <tr><td colspan="7" class="empty-row">Loading test history...</td></tr>
+                        </tbody>
+                    </table>
+                    <div class="pagination-bar">
+                        <button id="btnTestsPrev" class="btn secondary compact" disabled>← Prev</button>
+                        <span id="testsPageInfo" class="page-info">Page 1 of 1</span>
+                        <button id="btnTestsNext" class="btn secondary compact" disabled>Next →</button>
+                    </div>
+                </div>
+
+                <div id="chaosHistoryView" class="table-wrap hidden">
+                    <table class="history-table">
+                        <thead>
+                            <tr>
+                                <th>ID</th>
+                                <th>Name</th>
+                                <th>Type</th>
+                                <th>Scope</th>
+                                <th>Duration</th>
+                                <th>Status</th>
+                                <th>Before → After (p99 / Err)</th>
+                                <th>Note</th>
+                            </tr>
+                        </thead>
+                        <tbody id="chaosHistoryBody">
+                            <tr><td colspan="8" class="empty-row">Loading chaos history...</td></tr>
+                        </tbody>
+                    </table>
+                    <div class="pagination-bar">
+                        <button id="btnChaosPrev" class="btn secondary compact" disabled>← Prev</button>
+                        <span id="chaosPageInfo" class="page-info">Page 1 of 1</span>
+                        <button id="btnChaosNext" class="btn secondary compact" disabled>Next →</button>
+                    </div>
                 </div>
             </section>
         </main>

@@ -1,6 +1,8 @@
 package com.example.control_plane;
 
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.messaging.simp.SimpMessagingTemplate;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.web.bind.annotation.CrossOrigin;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
@@ -10,8 +12,8 @@ import java.util.Map;
 
 /**
  * Surfaces the latest SLA-relevant latency distribution computed by the SLA
- * engine. Used to verify the real percentile math and to power a live status
- * panel on the dashboard.
+ * engine via REST and pushes updates over {@code /topic/sla} so dashboards do
+ * not need to poll.
  */
 @RestController
 @RequestMapping("/api/sla")
@@ -21,9 +23,10 @@ public class SlaStatusController {
     @Autowired
     private AggregateWindow aggregateWindow;
 
-    @GetMapping("/status")
-    public Map<String, Object> slaStatus() {
-        AggregatedMetrics m = aggregateWindow.aggregate();
+    @Autowired(required = false)
+    private SimpMessagingTemplate messagingTemplate;
+
+    public static Map<String, Object> toPayload(AggregatedMetrics m) {
         return Map.of(
                 "sample_count", m.getSampleCount(),
                 "min", m.getMin(),
@@ -35,5 +38,18 @@ public class SlaStatusController {
                 "error_rate", m.getErrorRate(),
                 "total_requests", m.getTotalRequests(),
                 "timestamp", m.getTimestamp());
+    }
+
+    @GetMapping("/status")
+    public Map<String, Object> slaStatus() {
+        return toPayload(aggregateWindow.aggregate());
+    }
+
+    @Scheduled(fixedRateString = "${sla.broadcast.interval-ms:2000}")
+    public void broadcastSlaStatus() {
+        if (messagingTemplate == null) {
+            return;
+        }
+        messagingTemplate.convertAndSend("/topic/sla", (Object) toPayload(aggregateWindow.aggregate()));
     }
 }

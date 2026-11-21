@@ -1,5 +1,9 @@
 package com.example.control_plane;
 
+import jakarta.validation.constraints.Max;
+import jakarta.validation.constraints.Min;
+import jakarta.validation.constraints.NotBlank;
+
 import java.util.HashMap;
 import java.util.Map;
 
@@ -11,7 +15,12 @@ import java.util.Map;
 public class ExperimentLaunchRequest {
 
     private String name;
+
+    @NotBlank(message = "type is required")
     private String type;
+
+    @Min(value = 1, message = "durationSeconds must be >= 1")
+    @Max(value = 3600, message = "durationSeconds must be <= 3600")
     private int durationSeconds = 30;
     private String scope = "ALL";
     private Map<String, Integer> intensity = new HashMap<>();

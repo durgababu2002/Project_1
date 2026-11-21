@@ -5,7 +5,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.messaging.simp.SimpMessagingTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
-import org.springframework.web.client.RestTemplate;
+import org.springframework.web.client.RestClient;
 
 import java.util.HashMap;
 import java.util.List;
@@ -50,7 +50,7 @@ public class SlaValidatorService {
     @Autowired
     private ChaosExperimentService chaosExperimentService;
 
-    private final RestTemplate restTemplate = new RestTemplate();
+    private RestClient restClient = ControlPlaneConfig.defaultRestClient();
 
     private final String locustHost;
     private final String targetApiHost;
@@ -61,11 +61,19 @@ public class SlaValidatorService {
     @Value("${sla.validator.enabled:true}")
     private boolean enabled;
 
+    @Autowired
     public SlaValidatorService(
             @Value("${locust.host:http://localhost:8089}") String locustHost,
             @Value("${target-api.url:http://localhost:8081}") String targetApiHost) {
         this.locustHost = locustHost;
         this.targetApiHost = targetApiHost;
+    }
+
+    @Autowired(required = false)
+    void setRestClient(RestClient restClient) {
+        if (restClient != null) {
+            this.restClient = restClient;
+        }
     }
 
     @Scheduled(fixedRateString = "${sla.validator.interval-ms:5000}")
@@ -74,9 +82,7 @@ public class SlaValidatorService {
             return;
         }
 
-        List<LoadTest> runningTests = loadTestRepository.findAll().stream()
-                .filter(t -> "RUNNING".equals(t.getStatus()))
-                .toList();
+        List<LoadTest> runningTests = loadTestRepository.findByStatus("RUNNING");
 
         for (LoadTest test : runningTests) {
             if (Boolean.TRUE.equals(breachedTests.get(test.getId()))) {
@@ -119,6 +125,7 @@ public class SlaValidatorService {
 
         long now = System.currentTimeMillis();
         test.setStatus("FAILED_SLA");
+        test.setEndedAt(now);
         test.setBreachReason(reason);
         loadTestRepository.save(test);
 
@@ -127,7 +134,7 @@ public class SlaValidatorService {
         // Week 3: also stop every running chaos experiment (game days count too).
         int rolledBackExperiments = chaosExperimentService.rollbackAllRunning(
                 "SLA_BREACH auto-remediation for test " + test.getId());
-        webhookAlertService.sendBreachAlert(test.getId(), test.getName(), reason, metrics, now);
+        webhookAlertService.sendBreachAlertAsync(test.getId(), test.getName(), reason, metrics, now);
 
         Map<String, Object> alert = new HashMap<>();
         alert.put("type", "SLA_BREACH");
@@ -155,7 +162,10 @@ public class SlaValidatorService {
             return;
         }
         try {
-            restTemplate.getForEntity(locustHost + "/stop", String.class);
+            restClient.get()
+                    .uri(locustHost + "/stop")
+                    .retrieve()
+                    .toBodilessEntity();
             System.out.println("[SLA] Auto-stopped Locust swarm for test " + test.getId());
         } catch (Exception e) {
             System.err.println("[SLA] Auto-stop failed: " + e.getMessage());
@@ -168,7 +178,10 @@ public class SlaValidatorService {
             return;
         }
         try {
-            restTemplate.postForEntity(targetApiHost + "/api/products/chaos/reset", null, String.class);
+            restClient.post()
+                    .uri(targetApiHost + "/api/products/chaos/reset")
+                    .retrieve()
+                    .toBodilessEntity();
             System.out.println("[SLA] Rolled back chaos injection on Target API for test " + test.getId());
         } catch (Exception e) {
             System.err.println("[SLA] Chaos rollback failed: " + e.getMessage());
