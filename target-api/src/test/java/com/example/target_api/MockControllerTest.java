@@ -16,6 +16,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 class MockControllerTest {
 
     @Test
+    @SuppressWarnings("unchecked")
     void concurrentCreateAndGetNeverExceedsMaxProducts() throws Exception {
         MockController controller = new MockController(new ChaosService(new SimpleMeterRegistry()));
         int workers = 50;
@@ -32,7 +33,7 @@ class MockControllerTest {
                     p.setName("Item-" + idx + "-" + j);
                     p.setPrice(10.0 + j);
                     controller.createProduct(p);
-                    ResponseEntity<List<MockController.Product>> list = controller.getProducts();
+                    ResponseEntity<Object> list = controller.getProducts();
                     assertThat(list.getBody()).isNotNull();
                 }
                 return null;
@@ -45,8 +46,25 @@ class MockControllerTest {
         }
         pool.shutdownNow();
 
-        List<MockController.Product> finalProducts = controller.getProducts().getBody();
+        List<MockController.Product> finalProducts = (List<MockController.Product>) controller.getProducts().getBody();
         assertThat(finalProducts).isNotNull();
         assertThat(finalProducts.size()).isLessThanOrEqualTo(MockController.MAX_PRODUCTS);
+    }
+
+    @Test
+    void payloadCorruptionReturnsTruncatedJsonAndHeader() throws Exception {
+        ChaosService chaos = new ChaosService(new SimpleMeterRegistry());
+        MockController controller = new MockController(chaos);
+
+        ChaosSpec spec = new ChaosSpec();
+        spec.setType(ChaosService.PAYLOAD_CORRUPTION);
+        spec.setDurationSeconds(30);
+        spec.setRatePercent(100);
+        chaos.inject(spec);
+
+        ResponseEntity<Object> res = controller.getProducts();
+        assertThat(res.getHeaders().getFirst("X-Chaos-Corrupted")).isEqualTo("true");
+        assertThat(res.getBody()).isInstanceOf(String.class);
+        assertThat((String) res.getBody()).contains("Truncated");
     }
 }

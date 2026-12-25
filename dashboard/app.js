@@ -8,7 +8,8 @@ const BASE_URL = (window.location.protocol.startsWith('http') && window.location
     ? window.location.origin
     : `${window.location.protocol.startsWith('http') ? window.location.protocol : 'http:'}//${HOSTNAME}:8080`;
 
-const TARGET_API_URL = `${window.location.protocol.startsWith('http') ? window.location.protocol : 'http:'}//${HOSTNAME}:8081`;
+document.getElementById('jaegerLink').href = `http://${HOSTNAME}:16686`;
+document.getElementById('grafanaLink').href = `http://${HOSTNAME}:3000`;
 
 function escapeHtml(value) {
     if (value === null || value === undefined) return '';
@@ -102,7 +103,7 @@ document.getElementById('btnLogout').addEventListener('click', () => {
 renderAuthBar();
 
 // ------------------------------------------------------------------
-// Setup Chart.js (Avg Latency vs p99 Latency)
+// Chart.js (Avg Latency vs p99 Latency)
 // ------------------------------------------------------------------
 const ctx = document.getElementById('metricsChart').getContext('2d');
 Chart.defaults.color = '#94a3b8';
@@ -143,14 +144,8 @@ const metricsChart = new Chart(ctx, {
             }
         },
         scales: {
-            y: {
-                beginAtZero: true,
-                grid: { color: 'rgba(255, 255, 255, 0.05)' }
-            },
-            x: {
-                grid: { display: false },
-                ticks: { maxTicksLimit: 10 }
-            }
+            y: { beginAtZero: true, grid: { color: 'rgba(255, 255, 255, 0.05)' } },
+            x: { grid: { display: false }, ticks: { maxTicksLimit: 10 } }
         },
         animation: false
     }
@@ -171,6 +166,7 @@ const rpsValue = document.getElementById('rpsValue');
 const latencyAvgValue = document.getElementById('latencyAvgValue');
 const errorRateValue = document.getElementById('errorRateValue');
 
+const chaosTargetSelect = document.getElementById('chaosTargetSelect');
 const chaosTypeSelect = document.getElementById('chaosTypeSelect');
 const chaosTypeDesc = document.getElementById('chaosTypeDesc');
 const chaosScopeSelect = document.getElementById('chaosScopeSelect');
@@ -184,20 +180,31 @@ const activeChaosList = document.getElementById('activeChaosList');
 const resilienceModeBadge = document.getElementById('resilienceModeBadge');
 const btnToggleResilience = document.getElementById('btnToggleResilience');
 const btnResetResilience = document.getElementById('btnResetResilience');
-let resilienceEnabled = false;
+const btnTogglePolicyDrawer = document.getElementById('btnTogglePolicyDrawer');
+const policyTunerDrawer = document.getElementById('policyTunerDrawer');
 
+const playbookSelect = document.getElementById('playbookSelect');
+const playbookDesc = document.getElementById('playbookDesc');
+const btnLaunchPlaybook = document.getElementById('btnLaunchPlaybook');
+const activePlaybookBox = document.getElementById('activePlaybookBox');
+const btnStopPlaybook = document.getElementById('btnStopPlaybook');
+
+let resilienceEnabled = false;
 let isRunning = false;
 let currentTestId = null;
+let activePlaybookRunId = null;
 let latestSlaData = { p50: 0, p95: 0, p99: 0, min: 0, max: 0, error_rate: 0, sample_count: 0 };
 let chaosLibrary = {};
+let playbookLibrary = [];
 let loadTestsCache = [];
 let chaosExperimentsCache = [];
+let playbookRunsCache = [];
+let alertDeliveriesCache = [];
 let testsPage = 0;
 let testsTotalPages = 1;
 let chaosPage = 0;
 let chaosTotalPages = 1;
 
-// Legacy per-request fallback counters (used only if non-summary messages arrive)
 let summaryMode = false;
 let requestsCount = 0;
 let errorsCount = 0;
@@ -237,45 +244,36 @@ function connectWebSocket() {
             connectionText.textContent = 'Connected to Control Plane';
 
             stompClient.subscribe('/topic/metrics', function (message) {
-                try {
-                    const metric = JSON.parse(message.body);
-                    processMetric(metric);
-                } catch(e) {
-                    console.error("Failed to parse metric:", e);
-                }
+                try { processMetric(JSON.parse(message.body)); } catch(e) {}
             });
 
             stompClient.subscribe('/topic/sla', function (message) {
-                try {
-                    const sla = JSON.parse(message.body);
-                    renderSlaStatus(sla);
-                } catch(e) {
-                    console.error("Failed to parse SLA payload:", e);
-                }
+                try { renderSlaStatus(JSON.parse(message.body)); } catch(e) {}
             });
 
             stompClient.subscribe('/topic/alerts', function (message) {
-                try {
-                    const alert = JSON.parse(message.body);
-                    showSlaAlert(alert);
-                } catch(e) {
-                    console.error("Failed to parse alert:", e);
-                }
+                try { showSlaAlert(JSON.parse(message.body)); } catch(e) {}
             });
-        }, function(error) {
-            console.error("STOMP connection error:", error);
-            if (!useNativeWs) {
-                useNativeWs = true;
-            }
+
+            stompClient.subscribe('/topic/playbooks', function (message) {
+                try {
+                    const run = JSON.parse(message.body);
+                    renderActivePlaybook(run);
+                    refreshPlaybooks();
+                    if (run.status === 'COMPLETED' || run.status === 'FAILED' || run.status === 'STOPPED') {
+                        refreshAllHistory();
+                        refreshResilienceStatus();
+                    }
+                } catch(e) {}
+            });
+        }, function() {
+            if (!useNativeWs) useNativeWs = true;
             connectionDot.className = 'dot disconnected';
             connectionText.textContent = 'Disconnected (Retrying...)';
             reconnectTimer = setTimeout(connectWebSocket, 3000);
         });
     } catch(e) {
-        console.error("WebSocket setup error:", e);
-        if (!useNativeWs) {
-            useNativeWs = true;
-        }
+        if (!useNativeWs) useNativeWs = true;
         connectionDot.className = 'dot disconnected';
         connectionText.textContent = 'Disconnected (Retrying...)';
         reconnectTimer = setTimeout(connectWebSocket, 3000);
@@ -312,6 +310,9 @@ function processMetric(metric) {
         rpsValue.innerHTML = `${rps} <span class="unit">req/s</span>`;
         latencyAvgValue.innerHTML = `${avgLatency} <span class="unit">ms</span>`;
         errorRateValue.innerHTML = `${errRate} <span class="unit">%</span>`;
+        if (metric.profile) {
+            document.getElementById('activeProfileLabel').textContent = metric.profile;
+        }
 
         pushChartPoint(avgLatency, latestSlaData.p99 || avgLatency);
         return;
@@ -328,15 +329,11 @@ function processMetric(metric) {
 setInterval(() => {
     if (summaryMode) return;
     if (requestsCount === 0) {
-        if (isZeroed) {
-            lastReset = Date.now();
-            return;
-        }
+        if (isZeroed) { lastReset = Date.now(); return; }
         isZeroed = true;
     } else {
         isZeroed = false;
     }
-
     const now = Date.now();
     const elapsedSec = Math.max((now - lastReset) / 1000, 0.1);
     const rps = Math.round(requestsCount / elapsedSec);
@@ -349,19 +346,21 @@ setInterval(() => {
 
     pushChartPoint(avgLatency, latestSlaData.p99 || avgLatency);
 
-    requestsCount = 0;
-    errorsCount = 0;
-    totalLatency = 0;
-    lastReset = now;
+    requestsCount = 0; errorsCount = 0; totalLatency = 0; lastReset = now;
 }, 1000);
 
-// SLA engine helpers
+// ------------------------------------------------------------------
+// SLA, Per-Endpoint Breakdown, & SRE Error Budget
+// ------------------------------------------------------------------
 function updateSlaLimits() {
     const p99 = parseFloat(document.getElementById('slaLimitP99Input').value) || 500;
     const err = parseFloat(document.getElementById('slaLimitErrInput').value) || 1;
+    const slo = parseFloat(document.getElementById('sloTargetInput').value) || 99.9;
+    const warmup = parseInt(document.getElementById('warmupSecondsInput').value, 10) || 0;
+    const consecutive = Math.max(1, parseInt(document.getElementById('consecutiveBreachesInput').value, 10) || 1);
     document.getElementById('slaLimitP99').textContent = p99;
     document.getElementById('slaLimitErr').textContent = err;
-    return { p99, err };
+    return { p99, err, slo, warmup, consecutive };
 }
 updateSlaLimits();
 
@@ -376,35 +375,70 @@ function renderSlaStatus(data) {
     document.getElementById('slaMax').innerHTML = ms(data.max);
     document.getElementById('slaErrRate').innerHTML = `${((Number(data.error_rate) || 0) * 100).toFixed(2)} <span class="unit">%</span>`;
     document.getElementById('slaSamples').textContent = data.sample_count || 0;
+
+    // Render SRE Error Budget Gauge
+    const eb = data.error_budget;
+    if (eb) {
+        const rem = Math.max(0, Math.min(100, Number(eb.budget_remaining_percent ?? 100)));
+        document.getElementById('budgetRemainingValue').innerHTML = `${Math.round(rem)} <span class="unit">%</span>`;
+        const fill = document.getElementById('budgetBarFill');
+        fill.style.width = `${rem}%`;
+        fill.className = 'budget-bar-fill' + (rem <= 20 ? ' danger' : rem <= 60 ? ' warn' : '');
+
+        const status = (eb.status || 'IDLE').toUpperCase();
+        const badge = document.getElementById('budgetStatusBadge');
+        badge.textContent = status;
+        badge.className = `badge ${status.toLowerCase().replace(/_/g, '-')}`;
+        document.getElementById('budgetMeta').textContent =
+            `Burn rate: ${Number(eb.burn_rate || 0).toFixed(1)}× · SLO ${eb.slo_target_percent || 99.9}%`;
+    }
+
+    // Render Per-Endpoint Breakdown Table
+    const endpoints = data.endpoints || {};
+    const epKeys = Object.keys(endpoints);
+    const wrap = document.getElementById('endpointBreakdownWrap');
+    const body = document.getElementById('endpointBreakdownBody');
+    if (epKeys.length === 0) {
+        wrap.classList.add('hidden');
+    } else {
+        wrap.classList.remove('hidden');
+        body.innerHTML = epKeys.map(ep => {
+            const m = endpoints[ep];
+            return `<tr>
+                <td><code>${escapeHtml(ep)}</code></td>
+                <td>${escapeHtml(m.sample_count || 0)}</td>
+                <td>${Math.round(m.p50 || 0)} ms</td>
+                <td>${Math.round(m.p95 || 0)} ms</td>
+                <td><strong>${Math.round(m.p99 || 0)} ms</strong></td>
+                <td>${((Number(m.error_rate) || 0) * 100).toFixed(2)}%</td>
+            </tr>`;
+        }).join('');
+    }
 }
 
 async function refreshSlaStatus() {
     try {
         const res = await fetch(`${BASE_URL}/api/sla/status`);
-        if (!res.ok) return;
-        const data = await res.json();
-        renderSlaStatus(data);
-    } catch(e) {
-        // Control Plane not reachable yet
-    }
+        if (res.ok) renderSlaStatus(await res.json());
+    } catch(e) {}
 }
 refreshSlaStatus();
 
 function showSlaAlert(alert) {
     document.getElementById('alertReason').textContent = alert.reason || 'SLA limits exceeded';
     document.getElementById('alertActions').textContent =
-        'Auto-remediation: ' + (alert.actions || []).join(' · ');
+        'Auto-remediation: ' + (alert.actions || []).join(' · ')
+        + (alert.resilienceScore !== undefined ? ` · Score: ${alert.resilienceScore}/100` : '');
     document.getElementById('alertBanner').classList.remove('hidden');
     if (isRunning) {
         btnStart.disabled = false;
         btnStop.disabled = true;
         isRunning = false;
     }
-    latencySlider.value = 0;
-    latencyValue.textContent = '0 ms';
-    errorSlider.value = 0;
-    errorValue.textContent = '0%';
+    latencySlider.value = 0; latencyValue.textContent = '0 ms';
+    errorSlider.value = 0; errorValue.textContent = '0%';
     refreshAllHistory();
+    refreshTopology();
 }
 
 document.getElementById('alertDismiss').addEventListener('click', () => {
@@ -412,7 +446,41 @@ document.getElementById('alertDismiss').addEventListener('click', () => {
 });
 
 // ------------------------------------------------------------------
-// Resilience4j Shield Controls
+// Live Service Dependency Topology Map
+// ------------------------------------------------------------------
+async function refreshTopology() {
+    try {
+        const res = await fetch(`${BASE_URL}/api/topology`);
+        if (!res.ok) return;
+        const data = await res.json();
+        const container = document.getElementById('topologyGraph');
+        const nodes = data.nodes || [];
+        if (nodes.length === 0) return;
+
+        container.innerHTML = nodes.map((n, idx) => {
+            const statusCls = (n.status || 'offline').toLowerCase();
+            const metaEntries = Object.entries(n.meta || {})
+                .map(([k, v]) => `${escapeHtml(k)}: <b>${escapeHtml(v)}</b>`)
+                .join(' · ');
+            const arrow = idx < nodes.length - 1 ? '<span class="topo-arrow">→</span>' : '';
+            return `
+                <div class="topo-node ${escapeHtml(statusCls)}">
+                    <div class="topo-node-head">
+                        <span class="topo-node-title">${escapeHtml(n.label)}</span>
+                        <span class="badge ${escapeHtml(statusCls)}">${escapeHtml(n.status)}</span>
+                    </div>
+                    <div class="topo-node-meta">${metaEntries}</div>
+                </div>
+                ${arrow}
+            `;
+        }).join('');
+    } catch(e) {}
+}
+
+document.getElementById('btnRefreshTopology').addEventListener('click', refreshTopology);
+
+// ------------------------------------------------------------------
+// Resilience4j Shield & Live Policy Tuner
 // ------------------------------------------------------------------
 function renderResilienceStatus(data) {
     if (!data) return;
@@ -424,33 +492,41 @@ function renderResilienceStatus(data) {
 
     document.getElementById('cbStateValue').textContent = data.circuitBreakerState || 'CLOSED';
     const failRate = typeof data.failureRate === 'number' && data.failureRate >= 0
-        ? `${data.failureRate.toFixed(1)}%`
-        : '0.0%';
+        ? `${data.failureRate.toFixed(1)}%` : '0.0%';
     document.getElementById('cbFailureRate').textContent = failRate;
     document.getElementById('bhAvailable').textContent = data.bulkheadAvailableCalls ?? '—';
     document.getElementById('fallbackCountValue').textContent = data.fallbackCount ?? 0;
+    document.getElementById('timeoutCountValue').textContent = data.timeoutCount ?? 0;
+    document.getElementById('rateLimitedValue').textContent = data.rateLimitedCount ?? 0;
+
+    if (data.config) {
+        const c = data.config;
+        document.getElementById('cfgFailRate').value = c.failureRateThreshold ?? 40;
+        document.getElementById('cfgSlowMs').value = c.slowCallDurationMs ?? 500;
+        document.getElementById('cfgBulkhead').value = c.maxConcurrentCalls ?? 25;
+        document.getElementById('cfgRetryMax').value = c.retryMaxAttempts ?? 2;
+        document.getElementById('cfgRateLimit').value = c.rateLimiterLimitForPeriod ?? 100;
+        document.getElementById('cfgTimeLimit').value = c.timeLimiterTimeoutMs ?? 1500;
+        document.getElementById('cfgRetryBackoff').checked = Boolean(c.retryExponentialBackoff);
+        document.getElementById('cfgRateEnabled').checked = Boolean(c.rateLimiterEnabled);
+        document.getElementById('cfgTimeEnabled').checked = Boolean(c.timeLimiterEnabled);
+    }
 }
 
 async function refreshResilienceStatus() {
     try {
         const res = await fetch(`${BASE_URL}/api/resilience/status`);
-        if (!res.ok) return;
-        renderResilienceStatus(await res.json());
-    } catch(e) {
-        // Ignore when offline
-    }
+        if (res.ok) renderResilienceStatus(await res.json());
+    } catch(e) {}
 }
 
 btnToggleResilience.addEventListener('click', async () => {
     try {
-        const res = await authFetch(`${BASE_URL}/api/resilience/toggle?enabled=${!resilienceEnabled}`, {
-            method: 'POST'
-        });
+        const res = await authFetch(`${BASE_URL}/api/resilience/toggle?enabled=${!resilienceEnabled}`, { method: 'POST' });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         renderResilienceStatus(await res.json());
-    } catch(e) {
-        alert(e.message || 'Failed to toggle Resilience4j shield');
-    }
+        refreshTopology();
+    } catch(e) { alert(e.message || 'Failed to toggle Resilience4j shield'); }
 });
 
 btnResetResilience.addEventListener('click', async () => {
@@ -458,18 +534,108 @@ btnResetResilience.addEventListener('click', async () => {
         const res = await authFetch(`${BASE_URL}/api/resilience/reset`, { method: 'POST' });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         renderResilienceStatus(await res.json());
-    } catch(e) {
-        alert(e.message || 'Failed to reset Circuit Breaker');
-    }
+    } catch(e) { alert(e.message || 'Failed to reset Circuit Breaker'); }
+});
+
+btnTogglePolicyDrawer.addEventListener('click', () => {
+    policyTunerDrawer.classList.toggle('hidden');
+});
+
+document.getElementById('btnApplyPolicy').addEventListener('click', async () => {
+    try {
+        const payload = {
+            failureRateThreshold: parseFloat(document.getElementById('cfgFailRate').value) || 40,
+            slowCallDurationMs: parseInt(document.getElementById('cfgSlowMs').value, 10) || 500,
+            maxConcurrentCalls: parseInt(document.getElementById('cfgBulkhead').value, 10) || 25,
+            retryMaxAttempts: parseInt(document.getElementById('cfgRetryMax').value, 10) || 2,
+            retryExponentialBackoff: document.getElementById('cfgRetryBackoff').checked,
+            rateLimiterEnabled: document.getElementById('cfgRateEnabled').checked,
+            rateLimiterLimitForPeriod: parseInt(document.getElementById('cfgRateLimit').value, 10) || 100,
+            timeLimiterEnabled: document.getElementById('cfgTimeEnabled').checked,
+            timeLimiterTimeoutMs: parseInt(document.getElementById('cfgTimeLimit').value, 10) || 1500
+        };
+        const res = await authFetch(`${BASE_URL}/api/resilience/config`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        renderResilienceStatus(await res.json());
+        policyTunerDrawer.classList.add('hidden');
+    } catch(e) { alert(e.message || 'Failed to update Resilience4j policy'); }
 });
 
 // ------------------------------------------------------------------
-// Load Test Controls
+// Game-Day Playbooks (Automated & A/B Compare)
+// ------------------------------------------------------------------
+async function loadPlaybookLibrary() {
+    try {
+        const res = await fetch(`${BASE_URL}/api/playbooks/library`);
+        if (!res.ok) return;
+        playbookLibrary = await res.json();
+        playbookSelect.innerHTML = playbookLibrary.map(p =>
+            `<option value="${escapeHtml(p.key)}">${escapeHtml(p.name)} (~${escapeHtml(p.estimatedSeconds)}s)</option>`
+        ).join('');
+        renderPlaybookDesc();
+    } catch(e) {}
+}
+
+function renderPlaybookDesc() {
+    const def = playbookLibrary.find(p => p.key === playbookSelect.value);
+    playbookDesc.textContent = def ? `${def.description} [${def.mode} · ${def.trafficProfile}]` : '';
+}
+
+playbookSelect.addEventListener('change', renderPlaybookDesc);
+
+function renderActivePlaybook(run) {
+    if (!run || run.status !== 'RUNNING') {
+        activePlaybookBox.classList.add('hidden');
+        activePlaybookRunId = null;
+        return;
+    }
+    activePlaybookRunId = run.id;
+    document.getElementById('activePlaybookName').textContent = run.name;
+    document.getElementById('activePlaybookStage').textContent = run.currentStage || 'Running...';
+    activePlaybookBox.classList.remove('hidden');
+}
+
+btnLaunchPlaybook.addEventListener('click', async () => {
+    const playbookKey = playbookSelect.value;
+    if (!playbookKey) return;
+    try {
+        const res = await authFetch(`${BASE_URL}/api/playbooks/run`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ playbookKey })
+        });
+        if (!res.ok) {
+            const err = await res.json().catch(() => ({}));
+            throw new Error(err.detail || `HTTP ${res.status}`);
+        }
+        const run = await res.json();
+        renderActivePlaybook(run);
+        refreshPlaybooks();
+    } catch(e) { alert(e.message || 'Failed to launch playbook'); }
+});
+
+btnStopPlaybook.addEventListener('click', async () => {
+    if (!activePlaybookRunId) return;
+    try {
+        await authFetch(`${BASE_URL}/api/playbooks/runs/${activePlaybookRunId}/stop`, { method: 'POST' });
+        activePlaybookBox.classList.add('hidden');
+        activePlaybookRunId = null;
+        refreshPlaybooks();
+    } catch(e) { alert(e.message || 'Failed to stop playbook'); }
+});
+
+// ------------------------------------------------------------------
+// Load Test Controls & A/B Run Compare
 // ------------------------------------------------------------------
 btnStart.addEventListener('click', async () => {
     try {
         const sla = updateSlaLimits();
         const name = (document.getElementById('testNameInput').value || '').trim() || 'UI Triggered Test';
+        const trafficProfile = document.getElementById('trafficProfileSelect').value || 'CONSTANT';
         const targetUsers = Math.max(1, parseInt(document.getElementById('targetUsersInput').value, 10) || 50);
         const spawnRate = Math.max(1, parseInt(document.getElementById('spawnRateInput').value, 10) || 10);
 
@@ -478,10 +644,14 @@ btnStart.addEventListener('click', async () => {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
                 name,
+                trafficProfile,
                 targetUsers,
                 spawnRate,
                 slaMaxP99Latency: sla.p99,
-                slaMaxErrorRate: sla.err
+                slaMaxErrorRate: sla.err,
+                sloTargetPercent: sla.slo,
+                warmupSeconds: sla.warmup,
+                consecutiveBreachesRequired: sla.consecutive
             })
         });
         if (!res.ok) {
@@ -490,17 +660,11 @@ btnStart.addEventListener('click', async () => {
         }
         const data = await res.json();
         currentTestId = data.id;
-
         btnStart.disabled = true;
         btnStop.disabled = false;
         isRunning = true;
-
+        document.getElementById('activeProfileLabel').textContent = trafficProfile;
         document.getElementById('alertBanner').classList.add('hidden');
-        requestsCount = 0;
-        errorsCount = 0;
-        totalLatency = 0;
-        lastReset = Date.now();
-        isZeroed = false;
 
         metricsChart.data.labels = [];
         metricsChart.data.datasets[0].data = [];
@@ -510,7 +674,6 @@ btnStart.addEventListener('click', async () => {
         testsPage = 0;
         refreshAllHistory();
     } catch(e) {
-        console.error(e);
         alert(e.message || "Failed to start test. Is Control Plane running?");
     }
 });
@@ -523,39 +686,56 @@ btnStop.addEventListener('click', async () => {
         btnStop.disabled = true;
         isRunning = false;
         refreshAllHistory();
-    } catch(e) {
-        alert(e.message || 'Failed to stop test');
-    }
+    } catch(e) { alert(e.message || 'Failed to stop test'); }
 });
 
-// Quick Legacy Chaos Sliders (direct Target API)
-latencySlider.addEventListener('input', (e) => {
-    latencyValue.textContent = `${e.target.value} ms`;
+document.getElementById('btnCompareRuns').addEventListener('click', async () => {
+    const runA = document.getElementById('compareRunA').value;
+    const runB = document.getElementById('compareRunB').value;
+    if (!runA || !runB) { alert('Select two historical runs to compare.'); return; }
+    try {
+        const res = await fetch(`${BASE_URL}/api/tests/compare?runA=${encodeURIComponent(runA)}&runB=${encodeURIComponent(runB)}`);
+        if (!res.ok) throw new Error('Unable to compare selected runs');
+        const data = await res.json();
+        const d = data.deltas || {};
+        const banner = document.getElementById('compareResultBanner');
+        banner.classList.remove('hidden');
+        banner.innerHTML = `
+            <strong>A/B Delta (#${escapeHtml(runA)} → #${escapeHtml(runB)}):</strong>
+            <span>p99: <b>${d.p99DeltaMs >= 0 ? '+' : ''}${escapeHtml(d.p99DeltaMs)} ms (${escapeHtml(d.p99DeltaPercent)}%)</b></span>
+            <span>Errors: <b>${d.errorRateDeltaPercentPoints >= 0 ? '+' : ''}${escapeHtml(d.errorRateDeltaPercentPoints)} pp</b></span>
+            <span>Score: <b>${d.scoreDelta >= 0 ? '+' : ''}${escapeHtml(d.scoreDelta)} pts</b></span>
+        `;
+    } catch(e) { alert(e.message); }
 });
 
+// ------------------------------------------------------------------
+// RBAC-Proxied Quick Sliders (closes direct :8081 bypass)
+// ------------------------------------------------------------------
+latencySlider.addEventListener('input', (e) => { latencyValue.textContent = `${e.target.value} ms`; });
 latencySlider.addEventListener('change', async (e) => {
     try {
-        await fetch(`${TARGET_API_URL}/api/products/chaos/delay?ms=${e.target.value}`, { method: 'POST' });
-    } catch(e) {
-        console.error(e);
+        await authFetch(`${BASE_URL}/api/chaos/quick/delay?ms=${e.target.value}`, { method: 'POST' });
+        refreshTopology();
+    } catch(err) {
+        alert(err.message || 'Sign in as ENGINEER to use Quick Sliders');
+        latencySlider.value = 0; latencyValue.textContent = '0 ms';
     }
 });
 
-errorSlider.addEventListener('input', (e) => {
-    errorValue.textContent = `${e.target.value}%`;
-});
-
+errorSlider.addEventListener('input', (e) => { errorValue.textContent = `${e.target.value}%`; });
 errorSlider.addEventListener('change', async (e) => {
-    const val = e.target.value;
     try {
-        await fetch(`${TARGET_API_URL}/api/products/chaos/errors?active=${val > 0}&ratePercent=${val}`, { method: 'POST' });
-    } catch(e) {
-        console.error(e);
+        await authFetch(`${BASE_URL}/api/chaos/quick/errors?ratePercent=${e.target.value}`, { method: 'POST' });
+        refreshTopology();
+    } catch(err) {
+        alert(err.message || 'Sign in as ENGINEER to use Quick Sliders');
+        errorSlider.value = 0; errorValue.textContent = '0%';
     }
 });
 
 // ------------------------------------------------------------------
-// Week 3 Chaos Game-Day Library & Launcher
+// Multi-Service Chaos Game-Day Library & Toxiproxy Network Chaos
 // ------------------------------------------------------------------
 async function loadChaosLibrary() {
     try {
@@ -567,22 +747,15 @@ async function loadChaosLibrary() {
             `<option value="${escapeHtml(k)}">${escapeHtml(chaosLibrary[k].name || k)}</option>`
         ).join('');
         renderChaosTypeFields();
-    } catch(e) {
-        console.error("Failed to load chaos library:", e);
-    }
+    } catch(e) {}
 }
 
 function renderChaosTypeFields() {
     const type = chaosTypeSelect.value;
     const def = chaosLibrary[type];
-    if (!def) {
-        chaosTypeDesc.textContent = '';
-        chaosIntensityInputs.innerHTML = '';
-        return;
-    }
+    if (!def) { chaosTypeDesc.textContent = ''; chaosIntensityInputs.innerHTML = ''; return; }
     chaosTypeDesc.textContent = def.description || '';
     chaosDurationInput.value = def.defaultDurationSeconds || 30;
-
     const keys = def.intensityKeys || [];
     const defaults = def.defaults || {};
     if (keys.length === 0) {
@@ -602,6 +775,7 @@ chaosTypeSelect.addEventListener('change', renderChaosTypeFields);
 btnLaunchChaos.addEventListener('click', async () => {
     const type = chaosTypeSelect.value;
     const scope = chaosScopeSelect.value;
+    const targetService = chaosTargetSelect.value || 'target-api';
     const durationSeconds = Math.max(1, parseInt(chaosDurationInput.value, 10) || 30);
     const intensity = {};
     document.querySelectorAll('.chaos-intensity-input').forEach(inp => {
@@ -613,9 +787,10 @@ btnLaunchChaos.addEventListener('click', async () => {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
-                name: (chaosLibrary[type]?.name || type) + ' (' + scope + ')',
+                name: `${chaosLibrary[type]?.name || type} (${targetService}/${scope})`,
                 type,
                 scope,
+                targetService,
                 durationSeconds,
                 intensity
             })
@@ -626,36 +801,70 @@ btnLaunchChaos.addEventListener('click', async () => {
         }
         chaosPage = 0;
         await refreshAllHistory();
-    } catch(e) {
-        console.error(e);
-        alert(e.message || "Failed to launch chaos experiment.");
-    }
+        refreshTopology();
+    } catch(e) { alert(e.message || "Failed to launch chaos experiment."); }
 });
 
 btnPanicRollback.addEventListener('click', async () => {
     try {
         await authFetch(`${BASE_URL}/api/chaos/experiments/rollback-all`, { method: 'POST' });
-        latencySlider.value = 0;
-        latencyValue.textContent = '0 ms';
-        errorSlider.value = 0;
-        errorValue.textContent = '0%';
+        latencySlider.value = 0; latencyValue.textContent = '0 ms';
+        errorSlider.value = 0; errorValue.textContent = '0%';
         await refreshAllHistory();
-    } catch(e) {
-        alert(e.message || 'Panic rollback failed');
-    }
+        refreshToxiproxy();
+        refreshTopology();
+    } catch(e) { alert(e.message || 'Panic rollback failed'); }
 });
 
 async function stopChaosExperiment(id) {
     try {
         await authFetch(`${BASE_URL}/api/chaos/experiments/${id}/stop`, { method: 'POST' });
         await refreshAllHistory();
-    } catch(e) {
-        alert(e.message || 'Failed to stop experiment');
-    }
+        refreshTopology();
+    } catch(e) { alert(e.message || 'Failed to stop experiment'); }
 }
 
+// Toxiproxy TCP Controls
+async function refreshToxiproxy() {
+    try {
+        const res = await fetch(`${BASE_URL}/api/chaos/network/toxics`);
+        if (!res.ok) return;
+        const data = await res.json();
+        const badge = document.getElementById('toxiproxyBadge');
+        badge.textContent = data.available ? 'ONLINE' : 'OFFLINE';
+        badge.className = data.available ? 'badge completed' : 'badge secondary';
+        const toxics = data.toxics || [];
+        document.getElementById('activeToxicsList').textContent = toxics.length === 0
+            ? (data.available ? 'No active TCP toxics.' : 'Start stack via Docker Compose to enable Toxiproxy.')
+            : 'Active toxics: ' + toxics.map(t => `${t.type} (${t.name})`).join(', ');
+    } catch(e) {}
+}
+
+document.querySelectorAll('.toxic-btn').forEach(btn => {
+    btn.addEventListener('click', async () => {
+        try {
+            const res = await authFetch(`${BASE_URL}/api/chaos/network/toxics`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ type: btn.dataset.toxic, stream: 'downstream', toxicity: 1.0 })
+            });
+            if (!res.ok) throw new Error('Toxiproxy unreachable');
+            refreshToxiproxy();
+            refreshTopology();
+        } catch(e) { alert(e.message || 'Failed to inject TCP toxic'); }
+    });
+});
+
+document.getElementById('btnClearToxics').addEventListener('click', async () => {
+    try {
+        await authFetch(`${BASE_URL}/api/chaos/experiments/rollback-all`, { method: 'POST' });
+        refreshToxiproxy();
+        refreshTopology();
+    } catch(e) { alert(e.message || 'Failed to clear TCP toxics'); }
+});
+
 // ------------------------------------------------------------------
-// History & Pagination
+// History Tables, Pagination & Post-Mortem Downloads
 // ------------------------------------------------------------------
 function statusBadge(status) {
     const s = (status || 'UNKNOWN').toUpperCase();
@@ -666,8 +875,7 @@ function statusBadge(status) {
 function formatDuration(startedAt, endedAt) {
     if (!startedAt) return '—';
     const end = endedAt || Date.now();
-    const sec = Math.max(0, Math.round((end - startedAt) / 1000));
-    return `${sec}s`;
+    return `${Math.max(0, Math.round((end - startedAt) / 1000))}s`;
 }
 
 function parseSnapshot(jsonStr) {
@@ -700,33 +908,50 @@ function renderActiveChaos(experiments) {
             <div class="active-chaos-card">
                 <div class="active-chaos-meta">
                     <strong>${escapeHtml(exp.name || exp.type)}</strong>
-                    <span>${escapeHtml(exp.scope)} · ${remaining}s left</span>
+                    <span>${escapeHtml(exp.targetService || 'target-api')} · ${escapeHtml(exp.scope)} · ${remaining}s left</span>
                 </div>
                 <button class="btn danger compact stop-chaos-btn" data-id="${escapeHtml(exp.id)}">Stop</button>
             </div>
         `;
     }).join('');
-
     activeChaosList.querySelectorAll('.stop-chaos-btn').forEach(btn => {
         btn.addEventListener('click', () => stopChaosExperiment(btn.dataset.id));
     });
 }
 
+function populateCompareDropdowns(tests) {
+    const opts = '<option value="">Select run...</option>' + tests.map(t =>
+        `<option value="${escapeHtml(t.id)}">#${escapeHtml(t.id)} ${escapeHtml(t.name || '')} (${t.resilienceEnabled ? 'ON' : 'OFF'})</option>`
+    ).join('');
+    const selA = document.getElementById('compareRunA');
+    const selB = document.getElementById('compareRunB');
+    const prevA = selA.value;
+    const prevB = selB.value;
+    selA.innerHTML = opts;
+    selB.innerHTML = opts;
+    if (prevA) selA.value = prevA;
+    if (prevB) selB.value = prevB;
+}
+
 function renderLoadTestsTable(tests) {
     const body = document.getElementById('loadTestsBody');
+    populateCompareDropdowns(tests || []);
     if (!tests || tests.length === 0) {
-        body.innerHTML = '<tr><td colspan="7" class="empty-row">No load tests recorded yet.</td></tr>';
+        body.innerHTML = '<tr><td colspan="10" class="empty-row">No load tests recorded yet.</td></tr>';
         return;
     }
     body.innerHTML = tests.map(t => `
         <tr>
             <td>#${escapeHtml(t.id)}</td>
             <td>${escapeHtml(t.name || 'Unnamed')}</td>
+            <td><code>${escapeHtml(t.trafficProfile || 'CONSTANT')}</code></td>
             <td>${escapeHtml(t.targetUsers)} / ${escapeHtml(t.spawnRate)}s</td>
-            <td>p99 ≤ ${escapeHtml(t.slaMaxP99Latency)}ms · err ≤ ${escapeHtml(t.slaMaxErrorRate)}%</td>
+            <td>${t.resilienceEnabled ? '<span class="badge completed">ON</span>' : '<span class="badge secondary">OFF</span>'}</td>
+            <td><strong>${t.resilienceScore !== null && t.resilienceScore !== undefined ? `${escapeHtml(t.resilienceScore)}/100` : '—'}</strong></td>
             <td>${statusBadge(t.status)}</td>
+            <td>${escapeHtml(t.triggeredBy || 'system')}</td>
             <td>${formatDuration(t.startedAt, t.endedAt)}</td>
-            <td>${escapeHtml(t.breachReason || '—')}</td>
+            <td><a class="doc-link" href="${BASE_URL}/api/reports/postmortem/${escapeHtml(t.id)}" target="_blank">.md ↗</a></td>
         </tr>
     `).join('');
 }
@@ -734,33 +959,95 @@ function renderLoadTestsTable(tests) {
 function renderChaosHistoryTable(experiments) {
     const body = document.getElementById('chaosHistoryBody');
     if (!experiments || experiments.length === 0) {
-        body.innerHTML = '<tr><td colspan="8" class="empty-row">No chaos experiments recorded yet.</td></tr>';
+        body.innerHTML = '<tr><td colspan="10" class="empty-row">No chaos experiments recorded yet.</td></tr>';
         return;
     }
     body.innerHTML = experiments.map(e => `
         <tr>
             <td>#${escapeHtml(e.id)}</td>
             <td>${escapeHtml(e.name || e.type)}</td>
+            <td><code>${escapeHtml(e.targetService || 'target-api')}</code></td>
             <td><code>${escapeHtml(e.type)}</code></td>
             <td>${escapeHtml(e.scope)}</td>
             <td>${escapeHtml(e.durationSeconds)}s</td>
             <td>${statusBadge(e.status)}</td>
             <td>${formatSnapDelta(e.metricsBeforeJson, e.metricsAfterJson)}</td>
+            <td>${escapeHtml(e.triggeredBy || 'system')}</td>
             <td>${escapeHtml(e.note || '—')}</td>
         </tr>
     `).join('');
 }
 
+function renderPlaybooksTable(runs) {
+    const body = document.getElementById('playbooksBody');
+    if (!runs || runs.length === 0) {
+        body.innerHTML = '<tr><td colspan="8" class="empty-row">No playbook runs recorded yet.</td></tr>';
+        return;
+    }
+    const active = runs.find(r => r.status === 'RUNNING');
+    renderActivePlaybook(active || null);
+    body.innerHTML = runs.map(r => `
+        <tr>
+            <td>#${escapeHtml(r.id)}</td>
+            <td>${escapeHtml(r.name)}</td>
+            <td><code>${escapeHtml(r.mode)}</code></td>
+            <td>${statusBadge(r.status)}</td>
+            <td>${escapeHtml(r.currentStage || '—')}</td>
+            <td><strong>${r.resilienceScore !== null && r.resilienceScore !== undefined ? `${escapeHtml(r.resilienceScore)}/100` : '—'}</strong></td>
+            <td>${escapeHtml(r.triggeredBy || 'system')}</td>
+            <td>${escapeHtml(r.summary || '—')}</td>
+        </tr>
+    `).join('');
+}
+
+function renderAlertsTable(deliveries) {
+    const body = document.getElementById('alertsBody');
+    if (!deliveries || deliveries.length === 0) {
+        body.innerHTML = '<tr><td colspan="8" class="empty-row">No webhook deliveries recorded yet.</td></tr>';
+        return;
+    }
+    body.innerHTML = deliveries.map(d => `
+        <tr>
+            <td>#${escapeHtml(d.id)}</td>
+            <td><code>${escapeHtml(d.eventType)}</code></td>
+            <td>${d.testId ? '#' + escapeHtml(d.testId) : '—'}</td>
+            <td><code>${escapeHtml(d.provider || 'NONE')}</code></td>
+            <td>${statusBadge(d.status)}</td>
+            <td>${escapeHtml(d.attempts)}</td>
+            <td>${escapeHtml(d.httpStatus || '—')}</td>
+            <td>${escapeHtml(d.errorMessage || d.payloadPreview || '—')}</td>
+        </tr>
+    `).join('');
+}
+
 function updatePaginationControls() {
-    document.getElementById('testsPageInfo').textContent =
-        `Page ${testsPage + 1} of ${Math.max(1, testsTotalPages)}`;
+    document.getElementById('testsPageInfo').textContent = `Page ${testsPage + 1} of ${Math.max(1, testsTotalPages)}`;
     document.getElementById('btnTestsPrev').disabled = testsPage <= 0;
     document.getElementById('btnTestsNext').disabled = testsPage + 1 >= testsTotalPages;
 
-    document.getElementById('chaosPageInfo').textContent =
-        `Page ${chaosPage + 1} of ${Math.max(1, chaosTotalPages)}`;
+    document.getElementById('chaosPageInfo').textContent = `Page ${chaosPage + 1} of ${Math.max(1, chaosTotalPages)}`;
     document.getElementById('btnChaosPrev').disabled = chaosPage <= 0;
     document.getElementById('btnChaosNext').disabled = chaosPage + 1 >= chaosTotalPages;
+}
+
+async function refreshPlaybooks() {
+    try {
+        const res = await fetch(`${BASE_URL}/api/playbooks/runs`);
+        if (res.ok) {
+            playbookRunsCache = await res.json();
+            renderPlaybooksTable(playbookRunsCache);
+        }
+    } catch(e) {}
+}
+
+async function refreshAlertDeliveries() {
+    try {
+        const res = await fetch(`${BASE_URL}/api/alerts/deliveries`);
+        if (res.ok) {
+            alertDeliveriesCache = await res.json();
+            renderAlertsTable(alertDeliveriesCache);
+        }
+    } catch(e) {}
 }
 
 async function refreshAllHistory() {
@@ -790,23 +1077,15 @@ async function refreshAllHistory() {
             renderActiveChaos(chaosExperimentsCache);
         }
         updatePaginationControls();
-    } catch(e) {
-        // Control Plane offline
-    }
+        refreshPlaybooks();
+        refreshAlertDeliveries();
+    } catch(e) {}
 }
 
-document.getElementById('btnTestsPrev').addEventListener('click', () => {
-    if (testsPage > 0) { testsPage--; refreshAllHistory(); }
-});
-document.getElementById('btnTestsNext').addEventListener('click', () => {
-    if (testsPage + 1 < testsTotalPages) { testsPage++; refreshAllHistory(); }
-});
-document.getElementById('btnChaosPrev').addEventListener('click', () => {
-    if (chaosPage > 0) { chaosPage--; refreshAllHistory(); }
-});
-document.getElementById('btnChaosNext').addEventListener('click', () => {
-    if (chaosPage + 1 < chaosTotalPages) { chaosPage++; refreshAllHistory(); }
-});
+document.getElementById('btnTestsPrev').addEventListener('click', () => { if (testsPage > 0) { testsPage--; refreshAllHistory(); } });
+document.getElementById('btnTestsNext').addEventListener('click', () => { if (testsPage + 1 < testsTotalPages) { testsPage++; refreshAllHistory(); } });
+document.getElementById('btnChaosPrev').addEventListener('click', () => { if (chaosPage > 0) { chaosPage--; refreshAllHistory(); } });
+document.getElementById('btnChaosNext').addEventListener('click', () => { if (chaosPage + 1 < chaosTotalPages) { chaosPage++; refreshAllHistory(); } });
 
 setInterval(() => {
     const hasRunningChaos = chaosExperimentsCache.some(e => e.status === 'RUNNING');
@@ -814,34 +1093,37 @@ setInterval(() => {
         renderActiveChaos(chaosExperimentsCache);
         refreshAllHistory();
     }
-    if (isRunning || hasRunningChaos) {
+    if (isRunning || hasRunningChaos || activePlaybookRunId) {
         refreshResilienceStatus();
+        refreshTopology();
     }
 }, 4000);
 
-// History tabs
-const tabLoadTests = document.getElementById('tabLoadTests');
-const tabChaosHistory = document.getElementById('tabChaosHistory');
-const loadTestsView = document.getElementById('loadTestsView');
-const chaosHistoryView = document.getElementById('chaosHistoryView');
-
-tabLoadTests.addEventListener('click', () => {
-    tabLoadTests.classList.add('active');
-    tabChaosHistory.classList.remove('active');
-    loadTestsView.classList.remove('hidden');
-    chaosHistoryView.classList.add('hidden');
-});
-
-tabChaosHistory.addEventListener('click', () => {
-    tabChaosHistory.classList.add('active');
-    tabLoadTests.classList.remove('active');
-    chaosHistoryView.classList.remove('hidden');
-    loadTestsView.classList.add('hidden');
+// History tabs (4 tabs)
+const tabMap = [
+    { btn: 'tabLoadTests', view: 'loadTestsView' },
+    { btn: 'tabChaosHistory', view: 'chaosHistoryView' },
+    { btn: 'tabPlaybooks', view: 'playbooksView' },
+    { btn: 'tabAlerts', view: 'alertsView' }
+];
+tabMap.forEach(({ btn, view }) => {
+    document.getElementById(btn).addEventListener('click', () => {
+        tabMap.forEach(item => {
+            document.getElementById(item.btn).classList.toggle('active', item.btn === btn);
+            document.getElementById(item.view).classList.toggle('hidden', item.view !== view);
+        });
+    });
 });
 
 document.getElementById('btnRefreshHistory').addEventListener('click', () => {
     refreshAllHistory();
     refreshResilienceStatus();
+    refreshTopology();
+    refreshToxiproxy();
+});
+
+document.getElementById('btnExportPostMortem').addEventListener('click', () => {
+    window.open(`${BASE_URL}/api/reports/postmortem/latest`, '_blank');
 });
 
 document.getElementById('btnExportReport').addEventListener('click', () => {
@@ -849,7 +1131,9 @@ document.getElementById('btnExportReport').addEventListener('click', () => {
         exportedAt: new Date().toISOString(),
         currentSla: latestSlaData,
         loadTests: loadTestsCache,
-        chaosExperiments: chaosExperimentsCache
+        chaosExperiments: chaosExperimentsCache,
+        playbookRuns: playbookRunsCache,
+        alertDeliveries: alertDeliveriesCache
     };
     const blob = new Blob([JSON.stringify(report, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
@@ -864,5 +1148,8 @@ document.getElementById('btnExportReport').addEventListener('click', () => {
 
 // Initial load
 loadChaosLibrary();
+loadPlaybookLibrary();
 refreshAllHistory();
 refreshResilienceStatus();
+refreshTopology();
+refreshToxiproxy();

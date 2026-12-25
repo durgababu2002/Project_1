@@ -1,0 +1,47 @@
+name: Chaos Quality Gate
+
+on:
+  workflow_dispatch:
+    inputs:
+      playbook:
+        description: "Game-Day Playbook key to execute"
+        required: true
+        default: "AB_DB_POOL_SHOWDOWN"
+        type: choice
+        options:
+          - AB_DB_POOL_SHOWDOWN
+          - AB_TAIL_LATENCY_STORM
+          - INVENTORY_CASCADE
+          - BREAKPOINT_FINDER
+          - PAYLOAD_CORRUPTION_DRILL
+      min_score:
+        description: "Minimum Resilience Score (0-100) required to pass gate"
+        required: true
+        default: "70"
+
+jobs:
+  chaos-quality-gate:
+    name: Run Automated Chaos Playbook Gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Start Resilience Engine Stack
+        run: docker compose up -d --build postgres redis jaeger toxiproxy inventory-api target-api control-plane load-generator
+
+      - name: Execute Chaos Quality Gate
+        run: |
+          python scripts/chaos-gate.py \
+            --base-url http://localhost:8080 \
+            --playbook "${{ inputs.playbook }}" \
+            --min-score "${{ inputs.min_score }}" \
+            --timeout 180
+
+      - name: Teardown Stack
+        if: always()
+        run: docker compose down -v

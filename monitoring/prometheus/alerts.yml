@@ -15,6 +15,30 @@ groups:
           summary: "Target API error rate is high"
           description: "5xx rate is {{ $value | humanizePercentage }} over the last 1m."
 
+      # SRE Fast Error-Budget Burn Rate (> 2x burn on 99.9% SLO = > 0.2% errors)
+      - alert: ErrorBudgetFastBurn
+        expr: |
+          (sum(rate(http_server_requests_seconds_count{job="target-api", status=~"5.."}[2m]))
+            / clamp_min(sum(rate(http_server_requests_seconds_count{job="target-api"}[2m])), 0.001))
+            / 0.001 > 2.0
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: "Target API SLO error budget fast burn"
+          description: "Error budget burn rate is {{ $value | printf \"%.1f\" }}x over 2m."
+
+      # Downstream Inventory API 5xx errors (cascading failure indicator)
+      - alert: DownstreamInventoryErrors
+        expr: |
+          sum(rate(http_server_requests_seconds_count{job="inventory-api", status=~"5.."}[1m])) > 0.5
+        for: 15s
+        labels:
+          severity: critical
+        annotations:
+          summary: "Downstream inventory-api is returning 5xx errors"
+          description: "Cascading failures may impact target-api unless Resilience4j Shield is enabled."
+
       # High p99 latency on the Target API (e.g. > 500ms for 1m)
       - alert: HighTargetLatencyP99
         expr: |

@@ -7,13 +7,16 @@ package com.example.target_api;
  *
  * <p>Supported {@code type} values (the "on-demand chaos experiment library"):
  * <ul>
- *   <li>{@code NETWORK_LATENCY}  - inject {@code delayMs} of delay per in-scope request</li>
- *   <li>{@code HTTP_5XX}         - throw 5xx for {@code errorRatePercent}% of in-scope requests</li>
- *   <li>{@code HTTP_4XX}         - throw a random 4xx for {@code ratePercent}% of in-scope requests</li>
- *   <li>{@code CPU_SPIKE}        - busy-burn CPU on a background thread until recovery</li>
- *   <li>{@code MEMORY_SPIKE}     - allocate and hold {@code memoryMb} of heap until recovery</li>
- *   <li>{@code DB_POOL_EXHAUSTION}- exhaust a {@code poolSize}-permit pool; requests wait
+ *   <li>{@code NETWORK_LATENCY}    - inject {@code delayMs} (+ optional {@code jitterMs}) for {@code percentAffected}% of in-scope requests</li>
+ *   <li>{@code TAIL_LATENCY}       - inject high-impact tail spikes ({@code delayMs} + {@code jitterMs}) on a small {@code percentAffected}% (e.g. 5%) so avg stays green while p99 explodes</li>
+ *   <li>{@code HTTP_5XX}           - throw 5xx for {@code errorRatePercent}% of in-scope requests</li>
+ *   <li>{@code HTTP_4XX}           - throw a random 4xx for {@code ratePercent}% of in-scope requests</li>
+ *   <li>{@code CPU_SPIKE}          - busy-burn CPU on a background thread until recovery</li>
+ *   <li>{@code MEMORY_SPIKE}       - allocate and hold {@code memoryMb} of heap until recovery</li>
+ *   <li>{@code DB_POOL_EXHAUSTION} - exhaust a {@code poolSize}-permit pool; requests wait
  *        {@code queryMs} per "query" and receive 503 when no permit is free</li>
+ *   <li>{@code PAYLOAD_CORRUPTION} - return truncated/malformed JSON for {@code ratePercent}% of in-scope requests</li>
+ *   <li>{@code SLOW_DRIP}          - throttle response delivery across slow chunks ({@code delayMs})</li>
  * </ul>
  */
 public class ChaosSpec {
@@ -24,8 +27,10 @@ public class ChaosSpec {
 
     // Intensity parameters (only the ones relevant to `type` are read).
     private Integer delayMs;
+    private Integer jitterMs;              // optional random spread on latency
+    private Integer percentAffected;       // 1-100, default 100 for NETWORK_LATENCY, 5 for TAIL_LATENCY
     private Integer errorRatePercent;      // 5xx
-    private Integer ratePercent;           // 4xx
+    private Integer ratePercent;           // 4xx / payload corruption
     private Integer burnMs;                // cpu
     private Integer memoryMb;
     private Integer poolSize;
@@ -39,6 +44,10 @@ public class ChaosSpec {
     public void setScope(String scope) { this.scope = scope; }
     public Integer getDelayMs() { return delayMs; }
     public void setDelayMs(Integer delayMs) { this.delayMs = delayMs; }
+    public Integer getJitterMs() { return jitterMs; }
+    public void setJitterMs(Integer jitterMs) { this.jitterMs = jitterMs; }
+    public Integer getPercentAffected() { return percentAffected; }
+    public void setPercentAffected(Integer percentAffected) { this.percentAffected = percentAffected; }
     public Integer getErrorRatePercent() { return errorRatePercent; }
     public void setErrorRatePercent(Integer errorRatePercent) { this.errorRatePercent = errorRatePercent; }
     public Integer getRatePercent() { return ratePercent; }

@@ -85,4 +85,34 @@ class ProductResilienceServiceTest {
         resilience.reset();
         assertThat(resilience.status().get("circuitBreakerState")).isEqualTo("CLOSED");
     }
+
+    @Test
+    void liveConfigEnablesRateLimiterAndTimeLimiter() throws Exception {
+        ResiliencePolicyConfig cfg = new ResiliencePolicyConfig();
+        cfg.setRateLimiterEnabled(true);
+        cfg.setRateLimiterLimitForPeriod(2);
+        cfg.setRateLimiterRefreshPeriodMs(5000);
+        cfg.setTimeLimiterEnabled(true);
+        cfg.setTimeLimiterTimeoutMs(100);
+        cfg.setRetryMaxAttempts(1);
+        cfg.setRetryExponentialBackoff(true);
+        resilience.updateConfig(cfg);
+        resilience.setEnabled(true);
+
+        // Slow call hits TimeLimiter -> served from fallback and increments timeoutCount
+        ProductResilienceService.CatalogOutcome slowOutcome = resilience.executeGet(() -> {
+            Thread.sleep(300);
+            return cachedSeed;
+        });
+        assertThat(slowOutcome.fallback()).isTrue();
+        assertThat((Long) resilience.status().get("timeoutCount")).isGreaterThanOrEqualTo(1L);
+
+        // Second permit succeeds; third call rejected by RateLimiter -> 429
+        resilience.executeGet(() -> cachedSeed);
+        assertThatThrownBy(() -> resilience.executeGet(() -> cachedSeed))
+                .isInstanceOf(ResponseStatusException.class)
+                .extracting(e -> ((ResponseStatusException) e).getStatusCode().value())
+                .isEqualTo(429);
+        assertThat((Long) resilience.status().get("rateLimitedCount")).isGreaterThanOrEqualTo(1L);
+    }
 }

@@ -22,6 +22,12 @@ scrape_configs:
     static_configs:
       - targets: ["target-api:8081"]
 
+  # Downstream Inventory API Spring Boot metrics
+  - job_name: "inventory-api"
+    metrics_path: "/actuator/prometheus"
+    static_configs:
+      - targets: ["inventory-api:8082"]
+
   # Load Generator (Locust) custom Prometheus exporter
   - job_name: "load-generator"
     metrics_path: "/metrics"

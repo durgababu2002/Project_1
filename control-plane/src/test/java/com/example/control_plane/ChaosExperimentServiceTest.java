@@ -68,8 +68,9 @@ class ChaosExperimentServiceTest {
     @Test
     void libraryExposesAllFaultTypes() {
         assertThat(service.library().keySet()).containsExactlyInAnyOrder(
-                "NETWORK_LATENCY", "HTTP_5XX", "HTTP_4XX",
-                "CPU_SPIKE", "MEMORY_SPIKE", "DB_POOL_EXHAUSTION");
+                "NETWORK_LATENCY", "TAIL_LATENCY", "HTTP_5XX", "HTTP_4XX",
+                "CPU_SPIKE", "MEMORY_SPIKE", "DB_POOL_EXHAUSTION",
+                "PAYLOAD_CORRUPTION", "SLOW_DRIP");
     }
 
     @Test
