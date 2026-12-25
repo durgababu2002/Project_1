@@ -9,8 +9,8 @@ import java.util.Map;
 
 /**
  * Dashboard payload for launching a chaos experiment: which fault type from
- * the game-day library, for how long, at which intensity, and with what blast
- * radius (which HTTP methods are in scope).
+ * the game-day library, against which microservice, for how long, at which
+ * intensity, and with what blast radius.
  */
 public class ExperimentLaunchRequest {
 
@@ -23,6 +23,7 @@ public class ExperimentLaunchRequest {
     @Max(value = 3600, message = "durationSeconds must be <= 3600")
     private int durationSeconds = 30;
     private String scope = "ALL";
+    private String targetService = "target-api"; // target-api | inventory-api
     private Map<String, Integer> intensity = new HashMap<>();
 
     public String getName() { return name; }
@@ -33,6 +34,8 @@ public class ExperimentLaunchRequest {
     public void setDurationSeconds(int durationSeconds) { this.durationSeconds = durationSeconds; }
     public String getScope() { return scope; }
     public void setScope(String scope) { this.scope = scope; }
+    public String getTargetService() { return targetService; }
+    public void setTargetService(String targetService) { this.targetService = targetService; }
     public Map<String, Integer> getIntensity() { return intensity; }
     public void setIntensity(Map<String, Integer> intensity) { this.intensity = intensity; }
 }

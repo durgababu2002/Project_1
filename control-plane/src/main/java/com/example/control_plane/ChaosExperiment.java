@@ -7,13 +7,9 @@ import jakarta.persistence.GenerationType;
 import jakarta.persistence.Id;
 
 /**
- * Week 3 — persisted record of one on-demand chaos game day run. Steps through
+ * Persisted record of one on-demand chaos game-day run. Steps through
  * RUNNING -> COMPLETED (self-expiry), ROLLED_BACK (SLA breach auto-remediation
  * or manual stop) or FAILED (launch itself failed).
- *
- * <p>Keeps before/after SLA metrics snapshots so the dashboard can show the
- * blast radius on the real SLA in both directions (headroom before, breach
- * during, state after).</p>
  */
 @Entity
 public class ChaosExperiment {
@@ -23,12 +19,12 @@ public class ChaosExperiment {
     private Long id;
 
     private String name;
-    private String type;              // NETWORK_LATENCY | HTTP_5XX | HTTP_4XX | CPU_SPIKE | MEMORY_SPIKE | DB_POOL_EXHAUSTION
+    private String type;
     private String scope;             // ALL | GET | POST
     private int durationSeconds;
 
     @Column(length = 1000)
-    private String configJson;        // intensity parameters sent to the target API
+    private String configJson;
 
     private String status;            // RUNNING, COMPLETED, ROLLED_BACK, FAILED
     private Long startedAt;
@@ -42,6 +38,12 @@ public class ChaosExperiment {
 
     private boolean slaBreached;
     private String note;
+
+    @Column(name = "triggered_by", length = 100)
+    private String triggeredBy;
+
+    @Column(name = "target_service", length = 60)
+    private String targetService = "target-api";
 
     public Long getId() { return id; }
     public void setId(Long id) { this.id = id; }
@@ -69,4 +71,8 @@ public class ChaosExperiment {
     public void setSlaBreached(boolean slaBreached) { this.slaBreached = slaBreached; }
     public String getNote() { return note; }
     public void setNote(String note) { this.note = note; }
+    public String getTriggeredBy() { return triggeredBy; }
+    public void setTriggeredBy(String triggeredBy) { this.triggeredBy = triggeredBy; }
+    public String getTargetService() { return targetService; }
+    public void setTargetService(String targetService) { this.targetService = targetService; }
 }

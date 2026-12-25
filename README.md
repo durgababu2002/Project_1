@@ -1,13 +1,14 @@
-# 🛡️ API Resilience & Chaos Engineering Engine
+# 🛡️ API Resilience & Chaos Engineering Engine v2
 
-> A distributed, Spring Boot–driven platform for high-concurrency API stress testing, real-time nearest-rank SLA enforcement, chaos fault injection, Resilience4j circuit breaking, and automated self-healing.
+> A distributed, Spring Boot–driven platform for high-concurrency API stress testing, real-time nearest-rank SLA & SRE Error Budget enforcement, multi-service & TCP chaos fault injection, 5-pattern live-tunable Resilience4j protection, automated A/B Game-Day Playbooks, and OpenTelemetry tracing.
 
 ![Java](https://img.shields.io/badge/Java-17-orange)
 ![Spring Boot](https://img.shields.io/badge/Spring%20Boot-4.0.7-brightgreen)
-![Resilience4j](https://img.shields.io/badge/Resilience4j-2.3.0-blue)
+![Resilience4j](https://img.shields.io/badge/Resilience4j-5%20Patterns-blue)
 ![Spring Security](https://img.shields.io/badge/Spring%20Security-JWT%20RBAC-red)
-![Flyway](https://img.shields.io/badge/Flyway-PostgreSQL-informational)
-![Docker](https://img.shields.io/badge/Docker-7%20Containers-2496ED)
+![Flyway](https://img.shields.io/badge/Flyway-PostgreSQL%20V2-informational)
+![OpenTelemetry](https://img.shields.io/badge/OpenTelemetry-Jaeger%20OTLP-purple)
+![Docker](https://img.shields.io/badge/Docker-10%20Containers-2496ED)
 
 ---
 
@@ -17,7 +18,7 @@
 3. [System Architecture & Container Ecosystem](#-system-architecture--container-ecosystem)
 4. [Life of a Load Test & Auto-Remediation](#-life-of-a-load-test--auto-remediation)
 5. [The SLA Engine & Resilience4j Shield](#-the-sla-engine--resilience4j-shield)
-6. [Observability Stack (Prometheus & Grafana)](#-observability-stack-prometheus--grafana)
+6. [Observability Stack (Prometheus, Grafana & Jaeger)](#-observability-stack-prometheus--grafana)
 7. [Getting Started (One-Command Setup)](#-getting-started-one-command-setup)
 8. [Hands-On Demo Walkthrough](#-hands-on-demo-walkthrough)
 9. [REST API, Auth & WebSocket Reference](#-rest-api-auth--websocket-reference)
@@ -28,14 +29,14 @@
 
 ## 🌟 What is This Project?
 
-Imagine an e-commerce service during a flash sale. If a downstream database slows down or starts failing, requests pile up, threads saturate, and the service crashes. Teams usually discover these failure modes **after** hitting production.
+Imagine an e-commerce service during a flash sale. If a downstream service slows down or starts failing, requests pile up, threads saturate, and the service crashes. Teams usually discover these failure modes **after** hitting production.
 
-The **API Resilience Engine** is a self-contained resilience laboratory and automated safety net that lets engineers:
-1. **Simulate Traffic Swarms**: Drive configurable virtual-user load against a microservice via Locust.
-2. **Inject Time-Boxed Chaos**: Trigger 6 scoped fault types (`NETWORK_LATENCY`, `HTTP_5XX`, `HTTP_4XX`, `CPU_SPIKE`, `MEMORY_SPIKE`, `DB_POOL_EXHAUSTION`) with automatic self-expiry.
-3. **Enforce Strict Mathematical SLAs**: Compute exact nearest-rank percentiles (`p50`, `p95`, `p99`, `min`, `max`) over a 30-second sliding window—never relying on misleading averages.
-4. **Auto-Remediate Breaches**: Automatically stop traffic, roll back all injected chaos, and fire non-blocking async webhook alerts on SLA violation.
-5. **Prove Fault Tolerance with Resilience4j**: Toggle a **Circuit Breaker + Bulkhead + Retry + Cached Fallback** shield on `target-api` to compare unshielded failure vs. graceful degradation live.
+The **API Resilience Engine v2** is a self-contained resilience laboratory and automated safety net that lets engineers:
+1. **Simulate Realistic Traffic Shapes**: Drive configurable Locust load profiles (`CONSTANT`, `SPIKE` Flash Sale, `STEP_RAMP` Breakpoint Finder, `WAVE`, `SOAK`) with per-endpoint latency breakdowns.
+2. **Inject Multi-Service & TCP Chaos**: Trigger **9 time-boxed application faults** (`NETWORK_LATENCY`, `TAIL_LATENCY`, `HTTP_5XX`, `HTTP_4XX`, `CPU_SPIKE`, `MEMORY_SPIKE`, `DB_POOL_EXHAUSTION`, `PAYLOAD_CORRUPTION`, `SLOW_DRIP`) against either `target-api` or downstream `inventory-api`, plus real **TCP network chaos via Toxiproxy**.
+3. **Enforce Smart SLAs & SRE Error Budgets**: Compute exact nearest-rank percentiles (`p50`, `p95`, `p99`, `min`, `max`) globally and per-endpoint, with warmup grace windows, consecutive-breach confirmation, and live **Error Budget / Burn-Rate** tracking.
+4. **Run Automated A/B Game-Day Playbooks & CI Gates**: Launch one-click A/B showdowns (Resilience4j OFF vs. ON), generate **0–100 Resilience Scores**, export **Markdown Incident Post-Mortems**, and run `scripts/chaos-gate.py` in GitHub Actions.
+5. **Tune 5 Resilience4j Patterns Live**: Toggle and dynamically reconfigure **Circuit Breaker + Bulkhead + Retry (w/ Exponential Backoff) + Rate Limiter + Time Limiter** on `target-api` without restarting containers.
 
 ---
 
@@ -95,16 +96,19 @@ graph TD
     GRAF -->|"PromQL Queries"| PROM
 ```
 
-### Service Breakdown
+### Service Breakdown (10-Container Ecosystem)
 
 | Service | Container | Stack | Port(s) | Responsibility |
 | :--- | :--- | :--- | :--- | :--- |
-| **Control Plane** | `resilience_control` | Spring Boot 4, Java 17 | `8080` | Auth/JWT RBAC, test & chaos orchestration, Redis listeners, 5s SLA validator, `@Async` webhooks, WebSockets, Flyway, Swagger UI. |
-| **Target API** | `resilience_target` | Spring Boot 4, Java 17 | `8081` | Product catalog microservice with 6 time-boxed chaos faults and toggleable Resilience4j Circuit Breaker / Bulkhead / Retry. |
-| **Load Generator** | `resilience_locust` | Python 3.11, Locust | `8089`, `9189` | Simulates concurrent virtual users, publishes 1s telemetry summaries + 2s latency batches to Redis, exports Prometheus metrics. |
-| **PostgreSQL** | `resilience_postgres` | PostgreSQL 15 Alpine | `5432` | Flyway-managed schema for `load_test`, `chaos_experiment`, and `app_user` (`BCrypt` credentials). |
+| **Control Plane** | `resilience_control` | Spring Boot 4, Java 17 | `8080` | JWT RBAC, audit trails, Playbook A/B engine, Smart SLA & Error Budgets, Toxiproxy bridge, Post-Mortem generator, Slack/Discord webhook delivery log. |
+| **Target API** | `resilience_target` | Spring Boot 4, Java 17 | `8081` | Product catalog microservice with 9 chaos faults, downstream `inventory-api` enrichment, and live-tunable 5-pattern Resilience4j Shield. |
+| **Inventory API** | `resilience_inventory` | Spring Boot 4, Java 17 | `8082` | Downstream warehouse stock microservice with independent chaos injection & W3C trace propagation for multi-hop cascading failure drills. |
+| **Toxiproxy** | `resilience_toxiproxy` | Shopify Toxiproxy 2.9 | `8474`, `18081` | Real TCP/network-layer fault proxy (latency, bandwidth caps, TCP `reset_peer`, packet slicing). |
+| **Jaeger (OTLP)** | `resilience_jaeger` | Jaeger All-in-One 1.58 | `16686`, `4318` | OpenTelemetry trace collector & UI visualizing cross-service request spans (`control-plane` ↔ `target-api` ↔ `inventory-api`). |
+| **Load Generator** | `resilience_locust` | Python 3.11, Locust | `8089`, `9189` | Dynamic `LoadTestShape` traffic profiles (`CONSTANT`, `SPIKE`, `STEP_RAMP`, `WAVE`, `SOAK`), per-endpoint Redis telemetry, Prometheus exporter. |
+| **PostgreSQL** | `resilience_postgres` | PostgreSQL 15 Alpine | `5432` | Flyway V1+V2 schema for `load_test`, `chaos_experiment`, `playbook_run`, `alert_delivery`, `timeline_event`, and `app_user`. |
 | **Redis** | `resilience_redis` | Redis 7 Alpine | `6379` | Pub/Sub message broker decoupling Locust telemetry from the Control Plane. |
-| **Prometheus** | `resilience_prometheus` | Prometheus v2.53 | `9090` | Scrapes Spring Actuator (including Resilience4j & Chaos gauges) and Locust metrics every 5s. |
+| **Prometheus** | `resilience_prometheus` | Prometheus v2.53 | `9090` | Scrapes Spring Actuator across all 3 Java services + Locust every 5s; evaluates SRE fast-burn & downstream error alert rules. |
 | **Grafana** | `resilience_grafana` | Grafana 10.4 | `3000` | Auto-provisioned datasource and *Resilience Engine Overview* dashboard. |
 
 ---

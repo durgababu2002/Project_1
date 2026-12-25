@@ -6,6 +6,7 @@ __pycache__/
 # Java / Gradle / IDE build outputs
 **/bin/
 **/build/
+**/.gradle/
 
 # Local runtime logs / temp
 *.log

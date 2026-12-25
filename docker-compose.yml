@@ -29,12 +29,50 @@ services:
       retries: 10
     restart: unless-stopped
 
+  jaeger:
+    image: jaegertracing/all-in-one:1.58
+    container_name: resilience_jaeger
+    environment:
+      - COLLECTOR_OTLP_ENABLED=true
+    ports:
+      - "16686:16686"
+      - "4318:4318"
+    restart: unless-stopped
+
+  toxiproxy:
+    image: ghcr.io/shopify/toxiproxy:2.9.0
+    container_name: resilience_toxiproxy
+    ports:
+      - "8474:8474"
+      - "18081:18081"
+    restart: unless-stopped
+
+  inventory-api:
+    build:
+      context: ./inventory-api
+    container_name: resilience_inventory
+    environment:
+      - OTEL_TRACING_ENABLED=true
+      - OTEL_EXPORTER_OTLP_ENDPOINT=http://jaeger:4318/v1/traces
+    ports:
+      - "8082:8082"
+    depends_on:
+      - jaeger
+    restart: unless-stopped
+
   target-api:
     build:
       context: ./target-api
     container_name: resilience_target
+    environment:
+      - INVENTORY_API_URL=http://inventory-api:8082
+      - OTEL_TRACING_ENABLED=true
+      - OTEL_EXPORTER_OTLP_ENDPOINT=http://jaeger:4318/v1/traces
     ports:
       - "8081:8081"
+    depends_on:
+      - inventory-api
+      - jaeger
     restart: unless-stopped
 
   control-plane:
@@ -44,6 +82,11 @@ services:
     environment:
       - LOCUST_HOST=http://load-generator:8089
       - TARGET_API_URL=http://target-api:8081
+      - INVENTORY_API_URL=http://inventory-api:8082
+      - TOXIPROXY_URL=http://toxiproxy:8474
+      - JAEGER_UI_URL=http://localhost:16686
+      - OTEL_TRACING_ENABLED=true
+      - OTEL_EXPORTER_OTLP_ENDPOINT=http://jaeger:4318/v1/traces
       - SLA_WEBHOOK_URL=${SLA_WEBHOOK_URL:-}
       - JWT_SECRET=${JWT_SECRET:-resilience-engine-dev-jwt-secret-key-change-in-prod-2026}
     ports:
@@ -53,6 +96,10 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+      target-api:
+        condition: service_started
+      inventory-api:
+        condition: service_started
     restart: unless-stopped
 
   load-generator:
@@ -85,6 +132,7 @@ services:
       - "9090:9090"
     depends_on:
       - target-api
+      - inventory-api
       - control-plane
       - load-generator
     restart: unless-stopped

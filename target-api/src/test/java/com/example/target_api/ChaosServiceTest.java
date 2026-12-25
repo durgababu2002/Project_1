@@ -92,11 +92,11 @@ class ChaosServiceTest {
                     assertThat(code == 400 || code == 404 || code == 429).isTrue();
                 });
     }
-@Test
+    @Test
     void dbPoolExhaustionReturns503BeyondPoolSize() throws Exception {
         ChaosSpec spec = spec(ChaosService.DB_POOL_EXHAUSTION, 60_000, "ALL");
         spec.setPoolSize(1);
-        spec.setQueryMs(300);
+        spec.setQueryMs(600);
         chaos.inject(spec);
 
         // First request acquires the single permit and holds it for one "query".
@@ -108,7 +108,11 @@ class ChaosServiceTest {
             }
         });
         holder.start();
-        Thread.sleep(100);
+        long deadline = System.currentTimeMillis() + 1000;
+        while (System.currentTimeMillis() < deadline
+                && !Integer.valueOf(0).equals(chaos.status().get("db_pool_available"))) {
+            Thread.sleep(15);
+        }
 
         // Second concurrent request must be starved out -> 503.
         assertThatThrownBy(() -> chaos.applyChaos("GET"))
@@ -150,6 +154,43 @@ class ChaosServiceTest {
         chaos.reset();
         assertThat(chaos.status().get("cpu_burning")).isEqualTo(false);
         assertThat(chaos.status().get("faults_active")).isEqualTo(0);
+    }
+
+    @Test
+    void tailLatencyAffectsConfiguredPercentWithJitter() throws InterruptedException {
+        ChaosSpec s = spec(ChaosService.TAIL_LATENCY, 60, "ALL");
+        s.setDelayMs(120);
+        s.setJitterMs(30);
+        s.setPercentAffected(100);
+        chaos.inject(s);
+
+        long start = System.currentTimeMillis();
+        chaos.applyChaos("GET");
+        long elapsed = System.currentTimeMillis() - start;
+        assertThat(elapsed).isGreaterThanOrEqualTo(100L);
+    }
+
+    @Test
+    void payloadCorruptionTriggersAt100Percent() {
+        ChaosSpec s = spec(ChaosService.PAYLOAD_CORRUPTION, 60, "GET");
+        s.setRatePercent(100);
+        chaos.inject(s);
+
+        assertThat(chaos.shouldCorruptPayload("GET")).isTrue();
+        assertThat(chaos.shouldCorruptPayload("POST")).isFalse();
+    }
+
+    @Test
+    void slowDripDelaysAcrossChunks() throws InterruptedException {
+        ChaosSpec s = spec(ChaosService.SLOW_DRIP, 60, "ALL");
+        s.setDelayMs(160);
+        s.setPercentAffected(100);
+        chaos.inject(s);
+
+        long start = System.currentTimeMillis();
+        chaos.applyChaos("GET");
+        long elapsed = System.currentTimeMillis() - start;
+        assertThat(elapsed).isGreaterThanOrEqualTo(120L);
     }
 
     @Test

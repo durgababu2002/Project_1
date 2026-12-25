@@ -19,25 +19,30 @@ import java.util.Map;
 import java.util.Optional;
 
 /**
- * Week 3 — chaos game-day orchestrator on the control plane.
+ * Multi-service chaos game-day orchestrator on the Control Plane.
  *
- * <p>Launches time-boxed chaos experiments against the Target API, persists
- * every run (before/after SLA snapshots, status) to Postgres, auto-completes
- * runs whose time-box expires (<b>self-expiry on the platform too</b>), and
- * aggressively rolls back all running experiments — both on explicit stop and
- * as part of {@code SLA_BREACH} auto-remediation.</p>
+ * <p>Launches time-boxed chaos experiments against {@code target-api} or
+ * downstream {@code inventory-api}, persists every run with audit actor and
+ * before/after SLA snapshots to Postgres, auto-completes expired runs, and
+ * rolls back all running experiments on SLA breach or manual panic rollback.</p>
  */
 @Service
 public class ChaosExperimentService {
 
-    /** The on-demand experiment library definitions surfaced to the dashboard. */
+    /** The on-demand 9-fault experiment library surfaced to the dashboard. */
     static final Map<String, Map<String, Object>> LIBRARY = Map.ofEntries(
             Map.entry("NETWORK_LATENCY", Map.of(
                     "name", "Network Latency",
-                    "description", "Injects artificial delay (ms) on every in-scope request. Fails latency SLAs.",
+                    "description", "Injects artificial delay (ms) + optional jitter on a configurable % of in-scope requests.",
                     "defaultDurationSeconds", 30,
-                    "intensityKeys", List.of("delayMs"),
-                    "defaults", Map.of("delayMs", 800))),
+                    "intensityKeys", List.of("delayMs", "jitterMs", "percentAffected"),
+                    "defaults", Map.of("delayMs", 800, "jitterMs", 100, "percentAffected", 100))),
+            Map.entry("TAIL_LATENCY", Map.of(
+                    "name", "Tail Latency Spike (p99 Killer)",
+                    "description", "Hits only a small % of requests (e.g. 5%) with extreme latency spikes so averages stay green while p99 breaches.",
+                    "defaultDurationSeconds", 30,
+                    "intensityKeys", List.of("delayMs", "jitterMs", "percentAffected"),
+                    "defaults", Map.of("delayMs", 1500, "jitterMs", 500, "percentAffected", 5))),
             Map.entry("HTTP_5XX", Map.of(
                     "name", "HTTP 5xx Errors",
                     "description", "Returns 500 for the given percentage of in-scope requests. Fails error-rate SLAs.",
@@ -67,23 +72,48 @@ public class ChaosExperimentService {
                     "description", "Starvation failure: pool of poolSize permits, queryMs per query; overload gets 503.",
                     "defaultDurationSeconds", 30,
                     "intensityKeys", List.of("poolSize", "queryMs"),
-                    "defaults", Map.of("poolSize", 5, "queryMs", 300))));
+                    "defaults", Map.of("poolSize", 5, "queryMs", 300))),
+            Map.entry("PAYLOAD_CORRUPTION", Map.of(
+                    "name", "Payload Corruption",
+                    "description", "Returns malformed/truncated JSON payloads to test deserialization & client validation resilience.",
+                    "defaultDurationSeconds", 30,
+                    "intensityKeys", List.of("ratePercent"),
+                    "defaults", Map.of("ratePercent", 50))),
+            Map.entry("SLOW_DRIP", Map.of(
+                    "name", "Slow-Drip Response",
+                    "description", "Throttles response delivery across slow chunks to stress read timeouts and worker threads.",
+                    "defaultDurationSeconds", 30,
+                    "intensityKeys", List.of("delayMs", "percentAffected"),
+                    "defaults", Map.of("delayMs", 1200, "percentAffected", 100))));
 
     private final ChaosExperimentRepository repository;
     private final AggregateWindow aggregateWindow;
     private final String targetApiUrl;
+    private final String inventoryApiUrl;
+
+    @Autowired(required = false)
+    private TimelineService timelineService;
 
     private RestClient restClient = ControlPlaneConfig.defaultRestClient();
     private final ObjectMapper objectMapper = new ObjectMapper();
+
+    public ChaosExperimentService(
+            ChaosExperimentRepository repository,
+            AggregateWindow aggregateWindow,
+            String targetApiUrl) {
+        this(repository, aggregateWindow, targetApiUrl, "disabled");
+    }
 
     @Autowired
     public ChaosExperimentService(
             ChaosExperimentRepository repository,
             AggregateWindow aggregateWindow,
-            @Value("${target-api.url:http://localhost:8081}") String targetApiUrl) {
+            @Value("${target-api.url:http://localhost:8081}") String targetApiUrl,
+            @Value("${inventory-api.url:http://localhost:8082}") String inventoryApiUrl) {
         this.repository = repository;
         this.aggregateWindow = aggregateWindow;
         this.targetApiUrl = targetApiUrl;
+        this.inventoryApiUrl = inventoryApiUrl;
     }
 
     @Autowired(required = false)
@@ -93,7 +123,6 @@ public class ChaosExperimentService {
         }
     }
 
-    /** Game-day library: which experiments the dashboard may launch. */
     public Map<String, Map<String, Object>> library() {
         return LIBRARY;
     }
@@ -112,23 +141,28 @@ public class ChaosExperimentService {
         return repository.findById(id);
     }
 
-    /**
-     * Persists a new RUNNING experiment, snapshots SLA metrics <em>before</em>,
-     * then delegates the actual injection to the Target API. If the Target API
-     * cannot be reached the experiment is marked {@code FAILED} instead of
-     * pretending chaos happened.
-     */
     public ChaosExperiment launch(ExperimentLaunchRequest request) {
+        return launch(request, "system");
+    }
+
+    /**
+     * Persists a new RUNNING experiment with audit actor, snapshots SLA metrics before,
+     * and injects the fault on either target-api or downstream inventory-api.
+     */
+    public ChaosExperiment launch(ExperimentLaunchRequest request, String triggeredBy) {
         String type = request.getType() == null ? "" : request.getType().trim().toUpperCase();
         if (!LIBRARY.containsKey(type)) {
             throw new IllegalArgumentException("Unknown chaos experiment type: " + request.getType());
         }
+        String targetService = normalizeTargetService(request.getTargetService());
 
         long now = System.currentTimeMillis();
         ChaosExperiment exp = new ChaosExperiment();
         exp.setName(displayName(type, request.getName()));
         exp.setType(type);
         exp.setScope(normalizeScope(request.getScope()));
+        exp.setTargetService(targetService);
+        exp.setTriggeredBy(triggeredBy != null && !triggeredBy.isBlank() ? triggeredBy : "system");
         exp.setDurationSeconds(Math.max(1, request.getDurationSeconds()));
         exp.setStatus("RUNNING");
         exp.setStartedAt(now);
@@ -139,15 +173,56 @@ public class ChaosExperimentService {
         if (!injectOnTarget(saved)) {
             saved.setStatus("FAILED");
             saved.setEndedAt(System.currentTimeMillis());
-            saved.setNote("Target API unreachable - chaos was not injected; check target-api service");
+            saved.setNote("Target API unreachable - chaos was not injected; check " + targetService + " service");
             return repository.save(saved);
+        }
+
+        if (timelineService != null) {
+            timelineService.record(null, "CHAOS_INJECT", "WARN", exp.getTriggeredBy(),
+                    "Injected " + type + " on " + targetService + " (" + exp.getScope() + ", " + exp.getDurationSeconds() + "s)",
+                    exp.getConfigJson());
         }
         return saved;
     }
-/**
-     * Auto-completes RUNNING experiments whose time-box has elapsed. This is
-     * the platform-side counterpart of the Target API's self-expiry sweeper.
-     */
+
+    /** Proxied Quick Slider: injects or clears persistent latency through RBAC + audit trail. */
+    public Map<String, Object> applyQuickDelay(int ms, String triggeredBy) {
+        try {
+            restClient.post()
+                    .uri(targetApiUrl + "/api/products/chaos/delay?ms=" + Math.max(0, ms))
+                    .retrieve()
+                    .toBodilessEntity();
+            if (timelineService != null) {
+                timelineService.record(null, "CHAOS_INJECT", ms > 0 ? "WARN" : "INFO", triggeredBy,
+                        ms > 0 ? ("Quick slider set DB latency to " + ms + "ms") : "Quick slider cleared DB latency",
+                        null);
+            }
+            return Map.of("status", "ok", "delayMs", Math.max(0, ms), "triggeredBy", triggeredBy);
+        } catch (Exception e) {
+            throw new IllegalStateException("Target API unreachable: " + e.getMessage());
+        }
+    }
+
+    /** Proxied Quick Slider: injects or clears 500 error rate through RBAC + audit trail. */
+    public Map<String, Object> applyQuickErrors(int ratePercent, String triggeredBy) {
+        int safeRate = Math.max(0, Math.min(100, ratePercent));
+        boolean active = safeRate > 0;
+        try {
+            restClient.post()
+                    .uri(targetApiUrl + "/api/products/chaos/errors?active=" + active + "&ratePercent=" + safeRate)
+                    .retrieve()
+                    .toBodilessEntity();
+            if (timelineService != null) {
+                timelineService.record(null, "CHAOS_INJECT", active ? "WARN" : "INFO", triggeredBy,
+                        active ? ("Quick slider set 500 error rate to " + safeRate + "%") : "Quick slider cleared 500 errors",
+                        null);
+            }
+            return Map.of("status", "ok", "active", active, "ratePercent", safeRate, "triggeredBy", triggeredBy);
+        } catch (Exception e) {
+            throw new IllegalStateException("Target API unreachable: " + e.getMessage());
+        }
+    }
+
     @Scheduled(fixedRateString = "${chaos.completion-interval-ms:5000}")
     public synchronized void completeExpiredRuns() {
         long now = System.currentTimeMillis();
@@ -163,11 +238,6 @@ public class ChaosExperimentService {
         }
     }
 
-    /**
-     * Immediately stops every RUNNING experiment (state {@code ROLLED_BACK}) and
-     * resets all faults on the Target API. Called by the SLA engine during
-     * {@code SLA_BREACH} auto-remediation; returns how many runs were stopped.
-     */
     public synchronized int rollbackAllRunning(String note) {
         List<ChaosExperiment> running = repository.findByStatus("RUNNING");
         for (ChaosExperiment exp : running) {
@@ -176,7 +246,6 @@ public class ChaosExperimentService {
         return running.size();
     }
 
-    /** Rolls back a single running experiment; safely no-ops for finished ones. */
     public synchronized Optional<ChaosExperiment> stop(Long id) {
         return repository.findById(id).map(exp -> {
             if ("RUNNING".equals(exp.getStatus())) {
@@ -186,20 +255,25 @@ public class ChaosExperimentService {
         });
     }
 
-    /**
-     * Resets all faults directly on the Target API (used by dashboard panic
-     * rollback so legacy slider faults are also cleared even when no tracked
-     * experiment row is RUNNING).
-     */
+    /** Resets all faults on both target-api and downstream inventory-api. */
     public void resetTargetFaults() {
         try {
             restClient.post()
                     .uri(targetApiUrl + "/api/products/chaos/reset")
                     .retrieve()
                     .toBodilessEntity();
-            System.out.println("[CHAOS] Reset all Target API faults");
         } catch (Exception e) {
             System.err.println("[CHAOS] Target reset failed: " + e.getMessage());
+        }
+        if (inventoryApiUrl != null && !inventoryApiUrl.isBlank() && !"disabled".equalsIgnoreCase(inventoryApiUrl)) {
+            try {
+                restClient.post()
+                        .uri(inventoryApiUrl + "/api/inventory/chaos/reset")
+                        .retrieve()
+                        .toBodilessEntity();
+            } catch (Exception e) {
+                System.err.println("[CHAOS] Inventory reset failed: " + e.getMessage());
+            }
         }
     }
 
@@ -210,18 +284,20 @@ public class ChaosExperimentService {
         exp.setMetricsAfterJson(snapshotJson());
         exp.setNote(note);
         repository.save(exp);
+
+        String resetUri = "inventory-api".equalsIgnoreCase(exp.getTargetService())
+                ? inventoryApiUrl + "/api/inventory/chaos/reset"
+                : targetApiUrl + "/api/products/chaos/reset";
         try {
             restClient.post()
-                    .uri(targetApiUrl + "/api/products/chaos/reset")
+                    .uri(resetUri)
                     .retrieve()
                     .toBodilessEntity();
-            System.out.println("[CHAOS] Reset Target API faults for experiment " + exp.getId());
         } catch (Exception e) {
             System.err.println("[CHAOS] Target reset failed for experiment " + exp.getId() + ": " + e.getMessage());
         }
     }
 
-    /** POSTs the experiment spec to the Target API; false when it cannot be reached. */
     private boolean injectOnTarget(ChaosExperiment exp) {
         try {
             Map<String, Object> body = new HashMap<>();
@@ -233,10 +309,20 @@ public class ChaosExperimentService {
                         objectMapper.readValue(exp.getConfigJson(), new TypeReference<>() { });
                 body.putAll(intensity);
             } catch (JacksonException ignored) {
-                // configJson was written by us; treat parse failure as empty intensity
             }
+
+            String endpoint;
+            if ("inventory-api".equalsIgnoreCase(exp.getTargetService())) {
+                if (inventoryApiUrl == null || inventoryApiUrl.isBlank() || "disabled".equalsIgnoreCase(inventoryApiUrl)) {
+                    return false;
+                }
+                endpoint = inventoryApiUrl + "/api/inventory/chaos/experiment";
+            } else {
+                endpoint = targetApiUrl + "/api/products/chaos/experiment";
+            }
+
             restClient.post()
-                    .uri(targetApiUrl + "/api/products/chaos/experiment")
+                    .uri(endpoint)
                     .contentType(MediaType.APPLICATION_JSON)
                     .body(body)
                     .retrieve()
@@ -247,9 +333,6 @@ public class ChaosExperimentService {
             return false;
         }
     }
-// ------------------------------------------------------------------
-    // Helpers
-    // ------------------------------------------------------------------
 
     private Map<String, Integer> filterIntensity(String type, Map<String, Integer> intensity) {
         Map<String, Integer> filtered = new LinkedHashMap<>();
@@ -285,6 +368,13 @@ public class ChaosExperimentService {
         }
         String normalized = scope.trim().toUpperCase();
         return (normalized.equals("GET") || normalized.equals("POST")) ? normalized : "ALL";
+    }
+
+    private String normalizeTargetService(String service) {
+        if (service != null && "inventory-api".equalsIgnoreCase(service.trim())) {
+            return "inventory-api";
+        }
+        return "target-api";
     }
 
     private String snapshotJson() {

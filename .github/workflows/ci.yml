@@ -7,6 +7,33 @@ on:
     branches: [ main, master ]
 
 jobs:
+  inventory-api-test:
+    name: Inventory API (JUnit + JaCoCo)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Run inventory-api tests & JaCoCo report
+        working-directory: inventory-api
+        run: |
+          chmod +x gradlew
+          ./gradlew test jacocoTestReport --no-daemon
+
+      - name: Upload inventory-api JaCoCo report
+        uses: actions/upload-artifact@v4
+        with:
+          name: inventory-api-jacoco-report
+          path: inventory-api/build/reports/jacoco/test/
+
   target-api-test:
     name: Target API (JUnit + JaCoCo)
     runs-on: ubuntu-latest
@@ -62,7 +89,7 @@ jobs:
           path: control-plane/build/reports/jacoco/test/
 
   python-and-dashboard-check:
-    name: Load Generator & Dashboard Sync Check
+    name: Load Generator, Chaos Gate & Dashboard Sync Check
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -72,8 +99,10 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Verify Locust script syntax
-        run: python -m py_compile load-generator/locustfile.py
+      - name: Verify Python scripts syntax
+        run: |
+          python -m py_compile load-generator/locustfile.py
+          python -m py_compile scripts/chaos-gate.py
 
       - name: Verify dashboard and static assets are in sync
         run: |
@@ -83,7 +112,7 @@ jobs:
 
   docker-build-check:
     name: Docker Compose Validation & Build
-    needs: [ target-api-test, control-plane-test, python-and-dashboard-check ]
+    needs: [ inventory-api-test, target-api-test, control-plane-test, python-and-dashboard-check ]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

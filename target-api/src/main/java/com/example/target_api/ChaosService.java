@@ -20,26 +20,29 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
 /**
- * Week 3 — the "on-demand chaos experiment" fault engine.
+ * The on-demand chaos experiment fault engine.
  *
- * <p>Replaces the two ad-hoc injection flags in {@link MockController} with a
- * time-boxed fault library: NETWORK_LATENCY, HTTP_5XX, HTTP_4XX, CPU_SPIKE,
- * MEMORY_SPIKE, DB_POOL_EXHAUSTION.
+ * <p>Supports 9 time-boxed fault types: NETWORK_LATENCY (with optional jitter &
+ * affected %), TAIL_LATENCY, HTTP_5XX, HTTP_4XX, CPU_SPIKE, MEMORY_SPIKE,
+ * DB_POOL_EXHAUSTION, PAYLOAD_CORRUPTION, and SLOW_DRIP.</p>
  *
  * <p>Every fault carries a <em>blast radius</em> ({@code scope}: ALL, GET or
  * POST) and an <em>expiry</em>. A {@link Scheduled} sweeper automatically
  * expires faults once their time-box elapses so chaos self-heals
- * (<b>auto-recovery</b>) without an external actor.
+ * (<b>auto-recovery</b>) without an external actor.</p>
  */
 @Service
 public class ChaosService {
 
     public static final String NETWORK_LATENCY = "NETWORK_LATENCY";
+    public static final String TAIL_LATENCY = "TAIL_LATENCY";
     public static final String HTTP_5XX = "HTTP_5XX";
     public static final String HTTP_4XX = "HTTP_4XX";
     public static final String CPU_SPIKE = "CPU_SPIKE";
     public static final String MEMORY_SPIKE = "MEMORY_SPIKE";
     public static final String DB_POOL_EXHAUSTION = "DB_POOL_EXHAUSTION";
+    public static final String PAYLOAD_CORRUPTION = "PAYLOAD_CORRUPTION";
+    public static final String SLOW_DRIP = "SLOW_DRIP";
 
     /** One active, time-boxed fault. Expired faults are skipped and swept. */
     record ActiveFault(String type, Map<String, Integer> params, String scope, long activeUntil) {
@@ -99,7 +102,8 @@ public class ChaosService {
                 .description("Available DB pool permits (-1 when no pool fault active)")
                 .register(meterRegistry);
     }
-/**
+
+    /**
      * Turns a {@link ChaosSpec} into an active time-boxed fault and starts any
      * side effects (CPU burner / memory allocation). Returns a summary of what
      * was applied for observability and history persistence.
@@ -115,9 +119,18 @@ public class ChaosService {
 
         Map<String, Integer> params = new HashMap<>();
         switch (type) {
-            case NETWORK_LATENCY -> params.put("delayMs", positive(spec.getDelayMs(), 800));
-            case HTTP_5XX -> params.put("errorRatePercent", clampRate(spec.getErrorRatePercent()));
-            case HTTP_4XX -> params.put("ratePercent", clampRate(spec.getRatePercent()));
+            case NETWORK_LATENCY -> {
+                params.put("delayMs", positive(spec.getDelayMs(), 800));
+                params.put("jitterMs", nonNegative(spec.getJitterMs(), 0));
+                params.put("percentAffected", clampRate(spec.getPercentAffected(), 100));
+            }
+            case TAIL_LATENCY -> {
+                params.put("delayMs", positive(spec.getDelayMs(), 1500));
+                params.put("jitterMs", nonNegative(spec.getJitterMs(), 500));
+                params.put("percentAffected", clampRate(spec.getPercentAffected(), 5));
+            }
+            case HTTP_5XX -> params.put("errorRatePercent", clampRate(spec.getErrorRatePercent(), 100));
+            case HTTP_4XX -> params.put("ratePercent", clampRate(spec.getRatePercent(), 100));
             case CPU_SPIKE -> params.put("burnMs", positive(spec.getBurnMs(), 500));
             case MEMORY_SPIKE -> params.put("memoryMb", positive(spec.getMemoryMb(), 200));
             case DB_POOL_EXHAUSTION -> {
@@ -125,6 +138,11 @@ public class ChaosService {
                 params.put("poolSize", poolSize);
                 params.put("queryMs", positive(spec.getQueryMs(), 300));
                 dbPool = new Semaphore(poolSize);
+            }
+            case PAYLOAD_CORRUPTION -> params.put("ratePercent", clampRate(spec.getRatePercent(), 50));
+            case SLOW_DRIP -> {
+                params.put("delayMs", positive(spec.getDelayMs(), 900));
+                params.put("percentAffected", clampRate(spec.getPercentAffected(), 100));
             }
             default -> throw new IllegalArgumentException("Unknown chaos type: " + type);
         }
@@ -146,15 +164,34 @@ public class ChaosService {
                 continue;
             }
             switch (fault.type()) {
-                case NETWORK_LATENCY -> Thread.sleep(fault.param("delayMs", 0));
+                case NETWORK_LATENCY, TAIL_LATENCY -> applyLatency(fault);
+                case SLOW_DRIP -> applySlowDrip(fault);
                 case DB_POOL_EXHAUSTION -> applyPoolExhaustion(fault);
                 case HTTP_5XX -> maybeThrow(fault, HttpStatus.INTERNAL_SERVER_ERROR,
                         fault.param("errorRatePercent", 100));
                 case HTTP_4XX -> maybeThrow4xx(fault);
-                // CPU_SPIKE is handled by the background burner thread.
+                // CPU_SPIKE, MEMORY_SPIKE, and PAYLOAD_CORRUPTION are handled separately.
                 default -> { }
             }
         }
+    }
+
+    /** Returns true if an active PAYLOAD_CORRUPTION fault triggers for this request. */
+    public boolean shouldCorruptPayload(String method) {
+        long now = System.currentTimeMillis();
+        Random rng = randomSupplier.get();
+        for (ActiveFault fault : faults) {
+            if (fault.isExpired(now) || !fault.appliesTo(method)) {
+                continue;
+            }
+            if (PAYLOAD_CORRUPTION.equals(fault.type())) {
+                int rate = fault.param("ratePercent", 50);
+                if (rate >= 100 || rng.nextDouble() * 100 < rate) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     /** Immediately clears every active fault and its side effects. */
@@ -202,7 +239,8 @@ public class ChaosService {
         long now = System.currentTimeMillis();
         return faults.stream().anyMatch(f -> MEMORY_SPIKE.equals(f.type()) && !f.isExpired(now));
     }
-// ------------------------------------------------------------------
+
+    // ------------------------------------------------------------------
     // Auto-recovery sweeper
     // ------------------------------------------------------------------
 
@@ -225,6 +263,39 @@ public class ChaosService {
     // ------------------------------------------------------------------
     // Fault mechanics
     // ------------------------------------------------------------------
+
+    private void applyLatency(ActiveFault fault) throws InterruptedException {
+        int pct = fault.param("percentAffected", 100);
+        Random rng = randomSupplier.get();
+        if (pct < 100 && rng.nextDouble() * 100 >= pct) {
+            return;
+        }
+        int baseDelay = fault.param("delayMs", 0);
+        int jitter = fault.param("jitterMs", 0);
+        int extra = 0;
+        if (jitter > 0) {
+            // Tail-heavy spread: squared uniform skews toward occasional extreme spikes
+            double u = rng.nextDouble();
+            extra = (int) Math.round(jitter * (TAIL_LATENCY.equals(fault.type()) ? (0.3 + 0.7 * u * u) : u));
+        }
+        long total = Math.max(0L, (long) baseDelay + extra);
+        if (total > 0) {
+            Thread.sleep(total);
+        }
+    }
+
+    private void applySlowDrip(ActiveFault fault) throws InterruptedException {
+        int pct = fault.param("percentAffected", 100);
+        if (pct < 100 && randomSupplier.get().nextDouble() * 100 >= pct) {
+            return;
+        }
+        int totalMs = fault.param("delayMs", 900);
+        int chunks = 4;
+        long chunkDelay = Math.max(10L, totalMs / chunks);
+        for (int i = 0; i < chunks; i++) {
+            Thread.sleep(chunkDelay);
+        }
+    }
 
     private void applyPoolExhaustion(ActiveFault fault) throws InterruptedException {
         Semaphore pool = dbPool;
@@ -350,9 +421,16 @@ public class ChaosService {
         return Math.max(1, value);
     }
 
-    private static int clampRate(Integer value) {
+    private static int nonNegative(Integer value, int defaultValue) {
         if (value == null) {
-            return 100;
+            return defaultValue;
+        }
+        return Math.max(0, value);
+    }
+
+    private static int clampRate(Integer value, int defaultValue) {
+        if (value == null) {
+            return defaultValue;
         }
         return Math.max(0, Math.min(100, value));
     }
@@ -368,7 +446,7 @@ public class ChaosService {
 
     private double gaugeFaultsActive() { return faultsActive.get(); }
     private double gaugeDelayMs() {
-        return faults.stream().filter(f -> NETWORK_LATENCY.equals(f.type()))
+        return faults.stream().filter(f -> NETWORK_LATENCY.equals(f.type()) || TAIL_LATENCY.equals(f.type()))
                 .mapToInt(f -> f.param("delayMs", 0)).max().orElse(0);
     }
     private double gauge5xxRate() {

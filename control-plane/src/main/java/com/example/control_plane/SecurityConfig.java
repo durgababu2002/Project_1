@@ -97,13 +97,19 @@ public class SecurityConfig {
                                 "/api/sla/**",
                                 "/api/tests/**",
                                 "/api/chaos/**",
-                                "/api/resilience/status"
+                                "/api/resilience/status",
+                                "/api/resilience/config",
+                                "/api/playbooks/**",
+                                "/api/topology/**",
+                                "/api/reports/**",
+                                "/api/alerts/**"
                         ).permitAll()
                         .requestMatchers(
                                 HttpMethod.POST,
                                 "/api/tests/**",
                                 "/api/chaos/**",
-                                "/api/resilience/**"
+                                "/api/resilience/**",
+                                "/api/playbooks/**"
                         ).hasRole("ENGINEER")
                         .requestMatchers(HttpMethod.PUT, "/api/**").hasRole("ENGINEER")
                         .requestMatchers(HttpMethod.DELETE, "/api/**").hasRole("ENGINEER")

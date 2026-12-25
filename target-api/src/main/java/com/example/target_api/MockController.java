@@ -3,10 +3,12 @@ package com.example.target_api;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.server.ResponseStatusException;
 
+import java.util.ArrayList;
 import java.util.Deque;
 import java.util.List;
 import java.util.Map;
@@ -15,8 +17,8 @@ import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * Mock target microservice with Week 3 fault-injection capabilities and a
- * toggleable Resilience4j protection layer.
+ * Target microservice with 9-fault chaos injection, downstream inventory-api
+ * enrichment, and a live-tunable 5-pattern Resilience4j protection layer.
  */
 @RestController
 @RequestMapping("/api/products")
@@ -28,21 +30,31 @@ public class MockController {
     private final AtomicInteger productCount = new AtomicInteger(0);
     private final ChaosService chaosService;
     private final ProductResilienceService resilienceService;
+    private final InventoryClientService inventoryClient;
 
     public MockController(ChaosService chaosService) {
-        this(chaosService, new ProductResilienceService(new SimpleMeterRegistry()));
+        this(chaosService, new ProductResilienceService(new SimpleMeterRegistry()),
+                new InventoryClientService("disabled"));
+    }
+
+    public MockController(ChaosService chaosService, ProductResilienceService resilienceService) {
+        this(chaosService, resilienceService, new InventoryClientService("disabled"));
     }
 
     @Autowired
-    public MockController(ChaosService chaosService, ProductResilienceService resilienceService) {
+    public MockController(ChaosService chaosService,
+                          ProductResilienceService resilienceService,
+                          InventoryClientService inventoryClient) {
         this.chaosService = chaosService;
         this.resilienceService = resilienceService;
-        // Initialize with some dummy data
+        this.inventoryClient = inventoryClient;
+        // Initialize with seed catalog
         for (int i = 0; i < 5; i++) {
             Product p = new Product();
             p.setId(UUID.randomUUID().toString());
             p.setName("Product " + i);
             p.setPrice(10.0 + i);
+            p.setStock(20 + i * 5);
             products.addLast(p);
             productCount.incrementAndGet();
         }
@@ -50,10 +62,29 @@ public class MockController {
     }
 
     @GetMapping
-    public ResponseEntity<List<Product>> getProducts() throws Exception {
+    public ResponseEntity<Object> getProducts() throws Exception {
+        if (chaosService.shouldCorruptPayload("GET")) {
+            return ResponseEntity.ok()
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .header("X-Chaos-Corrupted", "true")
+                    .body("[{\"id\":\"corrupt\",\"name\":\"Truncated");
+        }
         ProductResilienceService.CatalogOutcome outcome = resilienceService.executeGet(() -> {
             chaosService.applyChaos("GET");
-            return List.copyOf(products);
+            Map<String, Integer> stockMap = inventoryClient.fetchStockMap();
+            if (stockMap.isEmpty()) {
+                return List.copyOf(products);
+            }
+            List<Product> enriched = new ArrayList<>();
+            for (Product p : products) {
+                Product copy = new Product();
+                copy.setId(p.getId());
+                copy.setName(p.getName());
+                copy.setPrice(p.getPrice());
+                copy.setStock(stockMap.getOrDefault(p.getName(), p.getStock()));
+                enriched.add(copy);
+            }
+            return enriched;
         });
         return ResponseEntity.ok()
                 .header("X-Resilience-Mode", outcome.resilienceEnabled() ? "ON" : "OFF")
@@ -63,34 +94,42 @@ public class MockController {
     }
 
     @PostMapping
-    public ResponseEntity<Product> createProduct(@RequestBody Product product) throws InterruptedException {
-        chaosService.applyChaos("POST");
-        product.setId(UUID.randomUUID().toString());
-        products.addLast(product);
-        if (productCount.incrementAndGet() > MAX_PRODUCTS) {
-            while (productCount.get() > MAX_PRODUCTS) {
-                if (products.pollFirst() != null) {
-                    productCount.decrementAndGet();
-                } else {
-                    break;
+    public ResponseEntity<Product> createProduct(@RequestBody Product product) throws Exception {
+        Product saved = resilienceService.executeProtected(() -> {
+            chaosService.applyChaos("POST");
+            product.setId(UUID.randomUUID().toString());
+            if (product.getStock() == null) {
+                product.setStock(10);
+            }
+            products.addLast(product);
+            if (productCount.incrementAndGet() > MAX_PRODUCTS) {
+                while (productCount.get() > MAX_PRODUCTS) {
+                    if (products.pollFirst() != null) {
+                        productCount.decrementAndGet();
+                    } else {
+                        break;
+                    }
                 }
             }
-        }
-        return ResponseEntity.status(HttpStatus.CREATED).body(product);
+            return product;
+        });
+        return ResponseEntity.status(HttpStatus.CREATED).body(saved);
     }
 
     @GetMapping("/{id}")
-    public ResponseEntity<Product> getProduct(@PathVariable String id) throws InterruptedException {
-        chaosService.applyChaos("GET");
-        return products.stream()
-                .filter(p -> p.getId().equals(id))
-                .findFirst()
-                .map(ResponseEntity::ok)
-                .orElse(ResponseEntity.notFound().build());
+    public ResponseEntity<Product> getProduct(@PathVariable String id) throws Exception {
+        return resilienceService.executeProtected(() -> {
+            chaosService.applyChaos("GET");
+            return products.stream()
+                    .filter(p -> p.getId().equals(id))
+                    .findFirst()
+                    .map(ResponseEntity::ok)
+                    .orElse(ResponseEntity.notFound().build());
+        });
     }
 
     // ------------------------------------------------------------------
-    // Week 3: on-demand chaos experiment API
+    // On-demand chaos experiment API
     // ------------------------------------------------------------------
 
     /** Launch a time-boxed fault from the experiment library. */
@@ -110,7 +149,7 @@ public class MockController {
     }
 
     // ------------------------------------------------------------------
-    // Legacy Week 1/2 direct endpoints (kept for dashboard sliders + SLA rollback)
+    // Direct endpoints (proxied through Control Plane + SLA rollback)
     // ------------------------------------------------------------------
 
     @PostMapping("/chaos/delay")
@@ -121,7 +160,7 @@ public class MockController {
         }
         ChaosSpec spec = new ChaosSpec();
         spec.setType(ChaosService.NETWORK_LATENCY);
-        spec.setDurationSeconds(86_400); // persistent until reset, like before
+        spec.setDurationSeconds(86_400);
         spec.setScope("ALL");
         spec.setDelayMs(ms);
         chaosService.inject(spec);
@@ -136,7 +175,7 @@ public class MockController {
         }
         ChaosSpec spec = new ChaosSpec();
         spec.setType(ChaosService.HTTP_5XX);
-        spec.setDurationSeconds(86_400); // persistent until reset, like before
+        spec.setDurationSeconds(86_400);
         spec.setScope("ALL");
         spec.setErrorRatePercent(ratePercent);
         chaosService.inject(spec);
@@ -150,7 +189,7 @@ public class MockController {
     }
 
     // ------------------------------------------------------------------
-    // Resilience4j protection controls
+    // Resilience4j protection controls & live policy tuning
     // ------------------------------------------------------------------
 
     @GetMapping("/resilience/status")
@@ -170,10 +209,30 @@ public class MockController {
         return ResponseEntity.ok(resilienceService.status());
     }
 
+    @GetMapping("/resilience/config")
+    public ResponseEntity<ResiliencePolicyConfig> getResilienceConfig() {
+        return ResponseEntity.ok(resilienceService.getConfig());
+    }
+
+    @PostMapping("/resilience/config")
+    public ResponseEntity<Map<String, Object>> updateResilienceConfig(@RequestBody ResiliencePolicyConfig config) {
+        return ResponseEntity.ok(resilienceService.updateConfig(config));
+    }
+
+    // ------------------------------------------------------------------
+    // Downstream topology health
+    // ------------------------------------------------------------------
+
+    @GetMapping("/downstream/status")
+    public ResponseEntity<Map<String, Object>> downstreamStatus() {
+        return ResponseEntity.ok(inventoryClient.status());
+    }
+
     public static class Product {
         private String id;
         private String name;
         private double price;
+        private Integer stock;
 
         public String getId() { return id; }
         public void setId(String id) { this.id = id; }
@@ -181,5 +240,7 @@ public class MockController {
         public void setName(String name) { this.name = name; }
         public double getPrice() { return price; }
         public void setPrice(double price) { this.price = price; }
+        public Integer getStock() { return stock; }
+        public void setStock(Integer stock) { this.stock = stock; }
     }
 }

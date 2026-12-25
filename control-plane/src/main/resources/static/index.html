@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>API Resilience Engine</title>
+    <title>API Resilience Engine v2</title>
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;600;800&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="style.css">
     <!-- Chart.js for metrics -->
@@ -16,10 +16,12 @@
     <div class="app-container">
         <header class="glass-panel">
             <div>
-                <h1>API Resilience Engine</h1>
+                <h1>API Resilience Engine <span class="version-pill">v2</span></h1>
                 <p class="header-subtitle">
-                    Spring Boot Control Plane · Real-Time SLA Engine · Chaos Game-Day Lab ·
-                    <a href="/swagger-ui.html" target="_blank" rel="noopener" class="doc-link">Swagger API Docs ↗</a>
+                    Control Plane · SRE Error Budgets · Multi-Service Chaos · A/B Playbooks ·
+                    <a href="/swagger-ui.html" target="_blank" rel="noopener" class="doc-link">Swagger ↗</a> ·
+                    <a id="jaegerLink" href="http://localhost:16686" target="_blank" rel="noopener" class="doc-link">Jaeger Traces ↗</a> ·
+                    <a id="grafanaLink" href="http://localhost:3000" target="_blank" rel="noopener" class="doc-link">Grafana ↗</a>
                 </p>
             </div>
             <div class="header-right">
@@ -58,12 +60,23 @@
             <section class="panel glass-panel controls">
                 <h2>Control Plane</h2>
 
+                <!-- Load Generator + Traffic Profiles -->
                 <div class="control-group">
-                    <h3>Load Generator</h3>
+                    <h3>Load Generator & Traffic Shape</h3>
                     <div class="form-stack">
                         <label class="field-row">
                             <span>Test Name</span>
                             <input type="text" id="testNameInput" value="UI Triggered Test" maxlength="80">
+                        </label>
+                        <label class="field-col">
+                            <span>Traffic Profile</span>
+                            <select id="trafficProfileSelect">
+                                <option value="CONSTANT">CONSTANT (Steady Load)</option>
+                                <option value="SPIKE">SPIKE (Flash-Sale 3× Burst)</option>
+                                <option value="STEP_RAMP">STEP_RAMP (Breakpoint Capacity Finder)</option>
+                                <option value="WAVE">WAVE (Sinusoidal Diurnal Traffic)</option>
+                                <option value="SOAK">SOAK (Long-Running Endurance)</option>
+                            </select>
                         </label>
                         <div class="field-pair">
                             <label class="field-col">
@@ -82,8 +95,9 @@
                     </div>
                 </div>
 
+                <!-- Smart SLA & SRE Error Budget Policy -->
                 <div class="control-group sla-config">
-                    <h3>SLA Policy (checked every 5s)</h3>
+                    <h3>Smart SLA & SLO Policy</h3>
                     <div class="sla-inputs">
                         <label>
                             <span>Max p99 Latency (ms)</span>
@@ -93,14 +107,49 @@
                             <span>Max Error Rate (%)</span>
                             <input type="number" id="slaLimitErrInput" value="1" min="0" step="0.5">
                         </label>
+                        <label>
+                            <span>SLO Target (%)</span>
+                            <input type="number" id="sloTargetInput" value="99.9" min="50" max="100" step="0.1">
+                        </label>
+                        <label>
+                            <span>Warmup Grace (s)</span>
+                            <input type="number" id="warmupSecondsInput" value="5" min="0" max="300">
+                        </label>
+                        <label>
+                            <span>Breach Ticks Required</span>
+                            <input type="number" id="consecutiveBreachesInput" value="1" min="1" max="10">
+                        </label>
                     </div>
-                    <p class="hint">On breach: auto-stop load · rollback chaos · async webhook alert</p>
+                    <p class="hint">On breach: auto-stop load · rollback all services · retry webhook</p>
                 </div>
 
-                <!-- Phase 2: Resilience4j Shield -->
+                <!-- Automated Game-Day Playbooks (A/B Showdown) -->
+                <div class="control-group playbook-group">
+                    <div class="section-head">
+                        <h3>Game-Day Playbooks</h3>
+                        <span class="badge running">A/B ENGINE</span>
+                    </div>
+                    <div class="form-stack">
+                        <label class="field-col">
+                            <span>Scenario Playbook</span>
+                            <select id="playbookSelect"></select>
+                        </label>
+                        <p id="playbookDesc" class="hint"></p>
+                        <button id="btnLaunchPlaybook" class="btn primary">Launch Playbook</button>
+                    </div>
+                    <div id="activePlaybookBox" class="active-playbook hidden">
+                        <div class="active-chaos-meta">
+                            <strong id="activePlaybookName">Playbook</strong>
+                            <span id="activePlaybookStage">Running...</span>
+                        </div>
+                        <button id="btnStopPlaybook" class="btn danger compact">Stop</button>
+                    </div>
+                </div>
+
+                <!-- 5-Pattern Resilience4j Shield + Live Policy Tuner -->
                 <div class="control-group resilience-group">
                     <div class="section-head">
-                        <h3>Resilience4j Shield</h3>
+                        <h3>Resilience4j Shield (5 Patterns)</h3>
                         <span id="resilienceModeBadge" class="badge failed">DISABLED</span>
                     </div>
                     <div class="resilience-stats">
@@ -108,29 +157,51 @@
                         <div><span>Failure Rate</span><strong id="cbFailureRate">0.0%</strong></div>
                         <div><span>Bulkhead Free</span><strong id="bhAvailable">25</strong></div>
                         <div><span>Fallbacks</span><strong id="fallbackCountValue">0</strong></div>
+                        <div><span>Timeouts</span><strong id="timeoutCountValue">0</strong></div>
+                        <div><span>Rate Limited</span><strong id="rateLimitedValue">0</strong></div>
                     </div>
                     <div class="btn-group">
                         <button id="btnToggleResilience" class="btn primary compact">Enable Shield</button>
                         <button id="btnResetResilience" class="btn secondary compact">Reset CB</button>
+                        <button id="btnTogglePolicyDrawer" class="btn secondary compact">Tune Policy</button>
                     </div>
-                    <p class="hint">Circuit Breaker + Bulkhead + Retry + cached catalog fallback on target-api</p>
+                    <div id="policyTunerDrawer" class="policy-drawer hidden">
+                        <div class="field-pair">
+                            <label class="field-col"><span>CB Fail %</span><input type="number" id="cfgFailRate" value="40" min="5" max="100"></label>
+                            <label class="field-col"><span>Slow Call ms</span><input type="number" id="cfgSlowMs" value="500" min="50"></label>
+                        </div>
+                        <div class="field-pair">
+                            <label class="field-col"><span>Bulkhead Max</span><input type="number" id="cfgBulkhead" value="25" min="1"></label>
+                            <label class="field-col"><span>Retry Attempts</span><input type="number" id="cfgRetryMax" value="2" min="1" max="6"></label>
+                        </div>
+                        <div class="field-pair">
+                            <label class="field-col"><span>Rate Limit/s</span><input type="number" id="cfgRateLimit" value="100" min="1"></label>
+                            <label class="field-col"><span>Time Limit ms</span><input type="number" id="cfgTimeLimit" value="1500" min="50"></label>
+                        </div>
+                        <div class="checkbox-row">
+                            <label><input type="checkbox" id="cfgRetryBackoff"> Exp Backoff</label>
+                            <label><input type="checkbox" id="cfgRateEnabled"> RateLimiter</label>
+                            <label><input type="checkbox" id="cfgTimeEnabled"> TimeLimiter</label>
+                        </div>
+                        <button id="btnApplyPolicy" class="btn primary compact">Apply Live Policy</button>
+                    </div>
                 </div>
 
-                <!-- Week 3 Chaos Game-Day Launcher -->
+                <!-- Multi-Service Chaos Game-Day Launcher (9 Faults) -->
                 <div class="control-group chaos-gameday">
                     <div class="section-head">
-                        <h3>Chaos Game-Day</h3>
-                        <button id="btnPanicRollback" class="btn danger compact" title="Stop all running experiments and reset Target API faults">Panic Rollback</button>
+                        <h3>Chaos Game-Day (9 Faults)</h3>
+                        <button id="btnPanicRollback" class="btn danger compact" title="Stop all running experiments and reset Target & Inventory faults">Panic Rollback</button>
                     </div>
                     <div class="form-stack">
-                        <label class="field-col">
-                            <span>Experiment Type</span>
-                            <select id="chaosTypeSelect">
-                                <option value="NETWORK_LATENCY">Network Latency</option>
-                            </select>
-                        </label>
-                        <p id="chaosTypeDesc" class="hint"></p>
                         <div class="field-pair">
+                            <label class="field-col">
+                                <span>Target Service</span>
+                                <select id="chaosTargetSelect">
+                                    <option value="target-api">target-api (:8081)</option>
+                                    <option value="inventory-api">inventory-api (:8082)</option>
+                                </select>
+                            </label>
                             <label class="field-col">
                                 <span>Scope</span>
                                 <select id="chaosScopeSelect">
@@ -139,11 +210,18 @@
                                     <option value="POST">POST</option>
                                 </select>
                             </label>
-                            <label class="field-col">
-                                <span>Duration (s)</span>
-                                <input type="number" id="chaosDurationInput" value="30" min="1" max="3600">
-                            </label>
                         </div>
+                        <label class="field-col">
+                            <span>Experiment Type</span>
+                            <select id="chaosTypeSelect">
+                                <option value="NETWORK_LATENCY">Network Latency</option>
+                            </select>
+                        </label>
+                        <p id="chaosTypeDesc" class="hint"></p>
+                        <label class="field-col">
+                            <span>Duration (s)</span>
+                            <input type="number" id="chaosDurationInput" value="30" min="1" max="3600">
+                        </label>
                         <div id="chaosIntensityInputs" class="intensity-grid"></div>
                         <button id="btnLaunchChaos" class="btn warning">Launch Chaos Experiment</button>
                     </div>
@@ -154,9 +232,24 @@
                     </div>
                 </div>
 
-                <!-- Quick Legacy Sliders -->
+                <!-- Toxiproxy TCP Network Chaos -->
+                <div class="control-group toxiproxy-group">
+                    <div class="section-head">
+                        <h3>TCP Network Chaos (Toxiproxy)</h3>
+                        <span id="toxiproxyBadge" class="badge secondary">CHECKING</span>
+                    </div>
+                    <div class="btn-group wrap-group">
+                        <button class="btn warning compact toxic-btn" data-toxic="latency">+400ms TCP</button>
+                        <button class="btn warning compact toxic-btn" data-toxic="bandwidth">50KB/s Cap</button>
+                        <button class="btn danger compact toxic-btn" data-toxic="reset_peer">TCP Reset</button>
+                        <button id="btnClearToxics" class="btn secondary compact">Clear</button>
+                    </div>
+                    <div id="activeToxicsList" class="hint">No active TCP toxics.</div>
+                </div>
+
+                <!-- Quick RBAC-Protected Sliders -->
                 <div class="control-group chaos-group">
-                    <h3>Quick Sliders (Target API Direct)</h3>
+                    <h3>Quick Sliders (RBAC Proxied)</h3>
                     <div class="chaos-controls">
                         <div class="chaos-item">
                             <label>Inject DB Latency (ms)</label>
@@ -172,10 +265,10 @@
                 </div>
             </section>
 
-            <!-- Metrics Panel -->
+            <!-- Metrics & Error Budget Panel -->
             <section class="panel glass-panel stats">
-                <h2>Real-Time Telemetry</h2>
-                <div class="stats-grid">
+                <h2>Real-Time Telemetry & SRE Error Budget</h2>
+                <div class="stats-grid four-col">
                     <div class="stat-card">
                         <h4>Throughput</h4>
                         <div class="stat-value" id="rpsValue">0 <span class="unit">req/s</span></div>
@@ -188,12 +281,32 @@
                         <h4>Error Rate</h4>
                         <div class="stat-value error" id="errorRateValue">0.00 <span class="unit">%</span></div>
                     </div>
+                    <div class="stat-card budget-card">
+                        <div class="budget-head">
+                            <h4>Error Budget</h4>
+                            <span id="budgetStatusBadge" class="badge completed">IDLE</span>
+                        </div>
+                        <div class="stat-value" id="budgetRemainingValue">100 <span class="unit">%</span></div>
+                        <div class="budget-bar-track"><div id="budgetBarFill" class="budget-bar-fill" style="width: 100%"></div></div>
+                        <span class="hint" id="budgetMeta">Burn rate: 0.0× · SLO 99.9%</span>
+                    </div>
                 </div>
             </section>
 
-            <!-- SLA Engine Panel (percentiles pushed via /topic/sla) -->
+            <!-- Live Service Dependency Topology Map -->
+            <section class="panel glass-panel topology">
+                <div class="section-head">
+                    <h2>Live Service Dependency Topology</h2>
+                    <button id="btnRefreshTopology" class="btn secondary compact">Refresh Map</button>
+                </div>
+                <div id="topologyGraph" class="topology-graph">
+                    <div class="topo-node healthy">Loading service topology...</div>
+                </div>
+            </section>
+
+            <!-- SLA Engine Panel + Per-Endpoint Breakdown -->
             <section class="panel glass-panel sla">
-                <h2>Real-Time SLA Engine</h2>
+                <h2>Real-Time SLA Engine & Per-Endpoint Breakdown</h2>
                 <p class="panel-subtitle">p50 / p95 / p99 / min / max streamed via WebSocket from Redis sliding window</p>
                 <div class="sla-grid">
                     <div class="sla-card">
@@ -221,29 +334,56 @@
                         <div class="stat-value" id="slaErrRate">0.00 <span class="unit">%</span></div>
                     </div>
                 </div>
+                <div id="endpointBreakdownWrap" class="endpoint-breakdown hidden">
+                    <table class="history-table compact-table">
+                        <thead>
+                            <tr>
+                                <th>Endpoint</th>
+                                <th>Samples</th>
+                                <th>p50</th>
+                                <th>p95</th>
+                                <th>p99</th>
+                                <th>Error Rate</th>
+                            </tr>
+                        </thead>
+                        <tbody id="endpointBreakdownBody"></tbody>
+                    </table>
+                </div>
                 <div class="sla-limits">
-                    <span>Samples in window: <b id="slaSamples">0</b> · SLA: p99 ≤ <b id="slaLimitP99">500</b> ms · errors ≤ <b id="slaLimitErr">1</b>%</span>
+                    <span>Samples in window: <b id="slaSamples">0</b> · SLA: p99 ≤ <b id="slaLimitP99">500</b> ms · errors ≤ <b id="slaLimitErr">1</b>% · Active Profile: <b id="activeProfileLabel">CONSTANT</b></span>
                 </div>
             </section>
 
-            <!-- Charts Panel -->
+            <!-- Charts & Run A/B Comparison Panel -->
             <section class="panel glass-panel charts">
-                <h2>Latency Distribution (Avg vs p99)</h2>
+                <div class="section-head">
+                    <h2>Latency Distribution (Avg vs p99)</h2>
+                    <div class="compare-controls">
+                        <select id="compareRunA" aria-label="Compare Run A"><option value="">Run A...</option></select>
+                        <span class="hint">vs</span>
+                        <select id="compareRunB" aria-label="Compare Run B"><option value="">Run B...</option></select>
+                        <button id="btnCompareRuns" class="btn secondary compact">Compare A/B</button>
+                    </div>
+                </div>
+                <div id="compareResultBanner" class="compare-banner hidden"></div>
                 <div class="chart-container">
                     <canvas id="metricsChart"></canvas>
                 </div>
             </section>
 
-            <!-- Run History Panel -->
+            <!-- Run History Panel (4 Tabs) -->
             <section class="panel glass-panel history">
                 <div class="history-header">
                     <div class="history-tabs">
-                        <button id="tabLoadTests" class="tab-btn active">Load Test History</button>
-                        <button id="tabChaosHistory" class="tab-btn">Chaos Game-Day History</button>
+                        <button id="tabLoadTests" class="tab-btn active">Load Tests</button>
+                        <button id="tabChaosHistory" class="tab-btn">Chaos History</button>
+                        <button id="tabPlaybooks" class="tab-btn">Playbook Runs</button>
+                        <button id="tabAlerts" class="tab-btn">Alert Deliveries</button>
                     </div>
                     <div class="history-actions">
                         <button id="btnRefreshHistory" class="btn secondary compact">Refresh</button>
-                        <button id="btnExportReport" class="btn primary compact">Export Report (JSON)</button>
+                        <button id="btnExportPostMortem" class="btn warning compact">Post-Mortem (.md)</button>
+                        <button id="btnExportReport" class="btn primary compact">Export JSON</button>
                     </div>
                 </div>
 
@@ -253,15 +393,18 @@
                             <tr>
                                 <th>ID</th>
                                 <th>Name</th>
+                                <th>Profile</th>
                                 <th>Users / Spawn</th>
-                                <th>SLA Limits</th>
+                                <th>Shield</th>
+                                <th>Score</th>
                                 <th>Status</th>
+                                <th>Actor</th>
                                 <th>Duration</th>
-                                <th>Breach Reason</th>
+                                <th>Report</th>
                             </tr>
                         </thead>
                         <tbody id="loadTestsBody">
-                            <tr><td colspan="7" class="empty-row">Loading test history...</td></tr>
+                            <tr><td colspan="10" class="empty-row">Loading test history...</td></tr>
                         </tbody>
                     </table>
                     <div class="pagination-bar">
@@ -277,16 +420,18 @@
                             <tr>
                                 <th>ID</th>
                                 <th>Name</th>
+                                <th>Target</th>
                                 <th>Type</th>
                                 <th>Scope</th>
                                 <th>Duration</th>
                                 <th>Status</th>
                                 <th>Before → After (p99 / Err)</th>
+                                <th>Actor</th>
                                 <th>Note</th>
                             </tr>
                         </thead>
                         <tbody id="chaosHistoryBody">
-                            <tr><td colspan="8" class="empty-row">Loading chaos history...</td></tr>
+                            <tr><td colspan="10" class="empty-row">Loading chaos history...</td></tr>
                         </tbody>
                     </table>
                     <div class="pagination-bar">
@@ -294,6 +439,46 @@
                         <span id="chaosPageInfo" class="page-info">Page 1 of 1</span>
                         <button id="btnChaosNext" class="btn secondary compact" disabled>Next →</button>
                     </div>
+                </div>
+
+                <div id="playbooksView" class="table-wrap hidden">
+                    <table class="history-table">
+                        <thead>
+                            <tr>
+                                <th>ID</th>
+                                <th>Playbook</th>
+                                <th>Mode</th>
+                                <th>Status</th>
+                                <th>Stage</th>
+                                <th>Score</th>
+                                <th>Actor</th>
+                                <th>Summary</th>
+                            </tr>
+                        </thead>
+                        <tbody id="playbooksBody">
+                            <tr><td colspan="8" class="empty-row">No playbook runs yet.</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+
+                <div id="alertsView" class="table-wrap hidden">
+                    <table class="history-table">
+                        <thead>
+                            <tr>
+                                <th>ID</th>
+                                <th>Event</th>
+                                <th>Test</th>
+                                <th>Provider</th>
+                                <th>Status</th>
+                                <th>Attempts</th>
+                                <th>HTTP</th>
+                                <th>Details</th>
+                            </tr>
+                        </thead>
+                        <tbody id="alertsBody">
+                            <tr><td colspan="8" class="empty-row">No webhook deliveries recorded yet.</td></tr>
+                        </tbody>
+                    </table>
                 </div>
             </section>
         </main>
